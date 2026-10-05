@@ -251,23 +251,46 @@ tests/            161 tests, no network
   and Ticket Tailor hold a number and there is no value either adapter can send
   that means "no limit", so the push reports the limit as still set and names
   where to change it, rather than reporting success.
-- The Eventbrite adapter is tested against a recorded transport but **has not
-  been run against a live Eventbrite organisation**. Verify the attendee
-  status strings and the ticket-class field names on first real use —
-  `tools/probe_eventbrite.py` does exactly that and names what to change:
+- **Eventbrite: the read path is verified against a live organisation**
+  (2026-10-05, one organisation, 45 attendees across 2 events). What the probe
+  confirmed, and what it could not:
+
+  | | |
+  | --- | --- |
+  | Attendee statuses | `Attending` and `Checked In`, both counted as going — correct |
+  | `cancelled` / `refunded` | **real booleans on the record**, which is the robust path: `_status()` checks the flags before the strings, so cancellation does not rest on guessing wording |
+  | Ticket class fields | all of them — `quantity_total`, `free`, `sales_end`, `quantity_sold`, `minimum_quantity`, `maximum_quantity` |
+  | Attendee pagination | `has_more_items` and `continuation` both present |
+  | `profile.name` / `profile.email` | both present |
+  | Event statuses | `completed`, `live` — both known to `remote_state()` |
+
+  **Still unverified, and worth being exact about: nothing on that account was
+  created by Turnout, so the whole write path is untested.** Create, ticket
+  class, publish, and the close that moves `sales_end` have never run. Nor has
+  a cancelled or refunded attendee been seen, so the `Not Attending` and
+  `Deleted` string arms of `_status()` are still read from documentation — the
+  flags make that a second line of defence rather than the only one.
+
+  Also seen: `capacity_is_custom` is `false` on that event. That is the default
+  for an event made in Eventbrite's own interface and **is not evidence that
+  Eventbrite ignores the capacity `_event_payload()` sends** — no Turnout-made
+  event exists there to check. Settle it by publishing one through Turnout and
+  running `python tools/probe_eventbrite.py --event <id>` against it. If
+  capacity turns out to be derived from the ticket classes, the cap is still
+  enforced, because `quantity_total` is set too.
+
+  To re-run the probe:
 
   ```bash
-  export TURNOUT_EB_TOKEN=...          # Developer links → API keys
+  export TURNOUT_EB_TOKEN=...          # the private token, not the public one
   python tools/probe_eventbrite.py
   ```
 
   Every call it makes is a GET, so it is safe to point at an account with real
   events in it, and it never prints a name or an email address — only which
   keys are present and the status strings themselves. It exits non-zero when
-  something contradicts what the adapter assumes. It no
-  longer claims a waiting list: the matrix said `partial` and the adapter set
-  nothing up, which put "waiting list" on the public page for a room that had
-  none.
+  something contradicts what the adapter assumes.
+
 - The Luma adapter is written against the published v1 description
   (`https://public-api.luma.com/openapi.json`) and tested the same way, but
   **has not been run against a live Luma Plus calendar**. Verify the guest
