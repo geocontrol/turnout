@@ -178,6 +178,13 @@
         {% endfor %}
       </div>
 
+      {% if compose.get(ch.id) and not ch.url %}
+        {# Facebook withdrew event creation from its API, so the best Turnout can
+           do is hand over the composer with the words already in it. #}
+        <p style="margin:9px 0 0"><a href="{{ compose[ch.id] }}" target="_blank"
+          rel="noopener noreferrer">Open {{ NAMES[ch.kind] }}'s composer with your text</a>
+          — then paste the address back in below.</p>
+      {% endif %}
       <form method="post" action="/channels/{{ ch.id }}" style="margin-top:11px">
         <label class="f"><span>Address</span><input name="url" value="{{ ch.url }}"
           placeholder="https://..."></label>

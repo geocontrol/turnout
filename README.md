@@ -112,6 +112,12 @@ finishes that event rather than making a second one. Two listings for one
 meeting is the mistake with no undo: the posters are already printed, and
 they point at whichever.
 
+**And a list too long to read says so.** Every platform is paged with a hard
+stop, and reaching it is reported rather than returned as a complete list —
+"no change" for a sold-out event that lost everybody past the limit is the
+failure that looks most like success. A failure partway through keeps the pages
+already read instead of discarding them.
+
 **And the platform is asked, not assumed.** Turnout's own state records what
 happened when it last called; it cannot know somebody deleted the event on
 the platform since. *Check listings and fetch sign-ups* asks. A listing that
@@ -173,15 +179,28 @@ turnout/
     actionnetwork.py  reads RSVPs back out of the group's own list
   templates/      base, index, event, list; _fields.html is the event's own
                   fields, rendered by both the start form and the event page
-tests/            65 tests, no network
+tests/            111 tests, no network
 ```
 
 ## Status
 
 - Steps 1 and 3 are exercised end to end.
+- **The clock.** The event carries its own timezone, chosen on the form, and
+  every platform is told the instant in UTC converted from it. A build that
+  cannot do that conversion — one with no timezone database, which is what a
+  packaged app on Windows is without `tzdata` — now refuses the publish
+  instead of sending the wall-clock time as though it were UTC. That is why
+  `tzdata` is a dependency rather than a suggestion.
+- **Taking a capacity off** reaches Luma, which can hold no ceiling. Eventbrite
+  and Ticket Tailor hold a number and there is no value either adapter can send
+  that means "no limit", so the push reports the limit as still set and names
+  where to change it, rather than reporting success.
 - The Eventbrite adapter is tested against a recorded transport but **has not
   been run against a live Eventbrite organisation**. Verify the attendee
-  status strings and the ticket-class field names on first real use.
+  status strings and the ticket-class field names on first real use. It no
+  longer claims a waiting list: the matrix said `partial` and the adapter set
+  nothing up, which put "waiting list" on the public page for a room that had
+  none.
 - The Luma adapter is written against the published v1 description
   (`https://public-api.luma.com/openapi.json`) and tested the same way, but
   **has not been run against a live Luma Plus calendar**. Verify the guest
@@ -189,11 +208,19 @@ tests/            65 tests, no network
   most groups this remains the paid option and step 1 remains the main path.
 - The Ticket Tailor adapter is written against the v1 documentation and
   tested the same way, but **has not been run against a live box office**.
-  Verify the ticket-type fields on first real use.
+  Verify the ticket-type fields on first real use, and two things in
+  particular: `waitlist_active` goes out form-encoded as the four characters
+  `false` on the reading that the field is a string enum, and if it is really a
+  boolean then every truthy check at the far end reads that as *on* — one line
+  in `_waitlist` either way. And `event_series_id` is used as the filter on
+  `/v1/issued_tickets`; if that is the wrong parameter name and unknown ones are
+  ignored, the read returns the whole box office and other events' attendees
+  would merge into this one.
 - The Action Network adapter is written against the v2 documentation and
   tested the same way, but **has not been run against a live API key**.
   Verify the attendance statuses on first real use. API access needs partner
-  status.
+  status. A person the API won't give up is no longer cached as empty: the
+  RSVP is kept nameless for that pass and filled in on the next fetch.
 - Not yet built: Meetup, atproto publishing, pushing sign-ups back into
   Action Network, evidence export, OAuth. Their capabilities are declared so
   the interface can be honest about what is coming; selecting one today gets

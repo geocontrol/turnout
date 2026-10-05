@@ -23,9 +23,13 @@ CAPABILITIES: dict[str, dict[str, str]] = {
         "capacity": NO, "waitlist": NO, "close": MANUAL,
         "read_signups": NO, "emails": NO, "live": NO,
     },
+    # `waitlist` is NO, not partial: Eventbrite has a waiting-list feature but
+    # this adapter sets nothing up for it and `_status` can never return one,
+    # so claiming it put "waiting list" on the public page for a room with no
+    # waiting list behind it.
     "eventbrite": {
         "create": YES, "update": YES, "cancel": YES,
-        "capacity": YES, "waitlist": PARTIAL, "close": PARTIAL,
+        "capacity": YES, "waitlist": NO, "close": PARTIAL,
         "read_signups": YES, "emails": YES, "live": YES,
     },
     # Everything Turnout asks about is a real endpoint here: a cap, a waiting
@@ -114,6 +118,94 @@ NOTES = {
 }
 
 
+class TimeError(ValueError):
+    """A wall-clock time that could not be placed in its timezone.
+
+    Raised rather than returning the string unconverted. An unconverted wall
+    clock sent as UTC is an event an hour out in British Summer Time, reported
+    as published — and the one reliable way to produce that is to run from a
+    build with no timezone database, which is exactly what a packaged Windows
+    app is. Failing the publish is recoverable; a poster printed off a listing
+    that says the wrong hour is not.
+    """
+
+
+class HttpError(RuntimeError):
+    """A platform refused a call, with the status code kept for the caller.
+
+    `remote_state` has to tell "this listing is gone" from "this platform is
+    having a bad afternoon", and it used to do that by looking for "404" in
+    the message text. A 500 whose body happened to mention 404 then read as a
+    deleted listing, which clears the address and lets the next Publish create
+    a second event — the one mistake with no undo.
+    """
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(f"{status_code}: {message}")
+        self.status_code = status_code
+
+
+def redact(message: str, *secrets: str | None) -> str:
+    """Keep saved access out of a message.
+
+    Every adapter message is written to the event log and rendered in the
+    interface, and platforms do echo the key back: Action Network answers a
+    bad one with `API Key invalid or not present <the key>`. A token sitting
+    in a log the group later pastes into a support email is a real incident.
+    """
+    for secret in secrets:
+        if secret and len(secret) > 6:
+            message = message.replace(secret, "…")
+    return message
+
+
+def event_timezone(event: dict) -> str:
+    """The event's timezone, however the row reached us.
+
+    One spelling, because `event.get("timezone", "Europe/London")` and
+    `event.get("timezone") or "Europe/London"` differ on the empty string that
+    a `NOT NULL DEFAULT` column will happily hold, and only one of them is
+    right.
+    """
+    return (event.get("timezone") or "").strip() or "Europe/London"
+
+
+def wants_no_cap(event: dict, quantity: int | None) -> bool:
+    """True when the organiser has deliberately taken the limit off.
+
+    `quantity is None` on its own is ambiguous — it is also what a channel that
+    cannot enforce a cap is told. Reading the event as well separates "there is
+    no number to send" from "this platform was never going to hold one", and
+    only the first is a change a platform needs to hear about. Without it,
+    clearing a capacity reached nothing and was reported as done: the room was
+    bigger and every platform still turned people away.
+    """
+    return quantity is None and event.get("capacity") in (None, "")
+
+
+def _placed(local_iso: str, tz: str) -> datetime:
+    """A typed wall-clock time, placed in the event's timezone."""
+    try:
+        from zoneinfo import ZoneInfo
+    except ImportError as exc:                       # pragma: no cover
+        raise TimeError("this build has no timezone support") from exc
+    try:
+        dt = datetime.fromisoformat(local_iso)
+    except (TypeError, ValueError) as exc:
+        raise TimeError(f"{local_iso!r} is not a date and time") from exc
+    if dt.tzinfo is not None:
+        return dt
+    try:
+        return dt.replace(tzinfo=ZoneInfo(tz))
+    except Exception as exc:
+        # Almost always a build with no timezone database rather than a typo:
+        # `zoneinfo` falls back to the system tzdb, and a packaged app on
+        # Windows has none unless `tzdata` was bundled with it.
+        raise TimeError(
+            f"this build can't place a time in {tz!r} — it has no timezone "
+            "database. Install the `tzdata` package.") from exc
+
+
 def utc_iso(local_iso: str, tz: str) -> str:
     """A wall-clock time as UTC 'YYYY-MM-DDTHH:MM:SSZ'.
 
@@ -123,14 +215,8 @@ def utc_iso(local_iso: str, tz: str) -> str:
     an event. Shared, because two adapters getting this subtly different is
     the kind of bug nobody finds until the clocks go back.
     """
-    try:
-        from zoneinfo import ZoneInfo
-        dt = datetime.fromisoformat(local_iso)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=ZoneInfo(tz))
-        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    except Exception:
-        return local_iso
+    return _placed(local_iso, tz).astimezone(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
 
 
 def zoned_iso(local_iso: str, tz: str) -> str:
@@ -143,14 +229,7 @@ def zoned_iso(local_iso: str, tz: str) -> str:
     and keeps the wall clock; sending plain UTC would land an hour out in
     British Summer Time, every time.
     """
-    try:
-        from zoneinfo import ZoneInfo
-        dt = datetime.fromisoformat(local_iso)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=ZoneInfo(tz))
-        return dt.isoformat(timespec="seconds")
-    except Exception:
-        return local_iso
+    return _placed(local_iso, tz).isoformat(timespec="seconds")
 
 
 def capability(kind: str, name: str) -> str:
@@ -220,11 +299,18 @@ def register(adapter_cls) -> Any:
 
 
 def get(kind: str, credential: dict | None = None) -> Adapter:
+    """The adapter for a kind, or the manual one for a kind with none.
+
+    Whether an adapter takes a credential is read off its signature rather
+    than discovered by catching TypeError: a TypeError raised *inside* an
+    `__init__` used to be caught here too, handing back an adapter with no
+    credential at all, which then made unauthenticated calls and reported a
+    confusing 401 instead of the real fault.
+    """
     cls = _REGISTRY.get(kind)
     if cls is None:
         from .manual import ManualAdapter
         return ManualAdapter()
-    try:
-        return cls(credential)
-    except TypeError:
-        return cls()
+    import inspect
+    takes_credential = len(inspect.signature(cls).parameters) > 0
+    return cls(credential) if takes_credential else cls()

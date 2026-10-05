@@ -3,5 +3,9 @@ uvicorn[standard]>=0.30
 jinja2>=3.1
 httpx>=0.27
 qrcode>=7.4
+# The timezone database. `zoneinfo` otherwise falls back to the system one,
+# which a packaged app on Windows does not have — and without it every
+# publish would refuse, or worse, go out an hour wrong.
+tzdata>=2024.1
 python-multipart>=0.0.9
 pytest>=8.0

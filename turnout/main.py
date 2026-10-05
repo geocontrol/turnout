@@ -26,6 +26,7 @@ from . import capacity as cap
 from . import db, service
 from .adapters import (ACCESS_FIELDS, CODES, IMPLEMENTED, KINDS, NAMES,
                        NEEDS_ACCESS, NOTES, can, capability, get)
+from .adapters.base import TimeError, event_timezone, utc_iso
 from .merge import suggest_merges, to_csv_rows
 
 HERE = os.path.dirname(__file__)
@@ -83,7 +84,7 @@ def _opt_int(raw: str | None, what: str, minimum: int | None = None,
     try:
         n = int(s)
     except ValueError:
-        raise HTTPException(400, f"{what} has to be a whole number, not {s!r}")
+        raise HTTPException(400, f"{what} has to be a whole number, not {s!r}") from None
     if minimum is not None and n < minimum:
         raise HTTPException(400, f"{what} can't be less than {minimum}")
     if maximum is not None and n > maximum:
@@ -110,6 +111,37 @@ def _one_of(raw: str, what: str, allowed: tuple[str, ...]) -> str:
 OVERSELL_MAX = 100
 
 POLICIES = ("waitlist", "close", "open")
+CAPACITY_MODES = ("pool", "allocated")
+
+
+def _timezones() -> list[str]:
+    """Zones to offer, commonest first, then everything the build knows.
+
+    A packaged build with no timezone database knows none, and that is worth
+    finding out on this screen rather than when a publish refuses: the adapters
+    convert the typed clock time to UTC and cannot do it without one.
+    """
+    try:
+        from zoneinfo import available_timezones
+        known = available_timezones()
+    except Exception:                                 # pragma: no cover
+        known = set()
+    common = ["Europe/London", "Europe/Dublin", "Europe/Paris", "Europe/Berlin",
+              "Europe/Madrid", "Europe/Lisbon", "UTC"]
+    head = [z for z in common if z in known]
+    return head + sorted(known - set(head))
+
+
+TIMEZONES = _timezones()
+templates.env.globals["TIMEZONES"] = TIMEZONES
+
+
+def _timezone(raw: str) -> str:
+    """A zone this build can actually place a time in."""
+    tz = (raw or "").strip() or "Europe/London"
+    if TIMEZONES and tz not in TIMEZONES:
+        raise HTTPException(400, f"{tz!r} is not a timezone this build knows")
+    return tz
 
 
 # ---------------------------------------------------------------- organiser
@@ -136,7 +168,8 @@ async def create_event(request: Request, _=Depends(require_organiser),
                        address: str = Form(""), accessibility: str = Form(""),
                        contact: str = Form(""), capacity: str = Form(""),
                        oversell_pct: str = Form("0"),
-                       capacity_mode: str = Form("pool")):
+                       capacity_mode: str = Form("pool"),
+                       timezone: str = Form("Europe/London")):
     """Everything the home page asked for, in one go.
 
     The whole event and every platform it should appear on arrive together,
@@ -149,15 +182,16 @@ async def create_event(request: Request, _=Depends(require_organiser),
     cap_n = _opt_int(capacity, "the capacity", minimum=0)
     oversell = _opt_int(oversell_pct, "the no-show margin",
                         minimum=0, maximum=OVERSELL_MAX) or 0
-    mode = _one_of(capacity_mode, "the capacity mode", ("pool", "allocated"))
+    mode = _one_of(capacity_mode, "the capacity mode", CAPACITY_MODES)
+    tz = _timezone(timezone)
     eid = db.new_id()
     slug = service.slugify(title, eid[:4])
     conn.execute(
         """INSERT INTO event (id, slug, title, strap, body, starts_at, ends_at,
-           venue, address, accessibility, contact, capacity, oversell_pct,
-           capacity_mode, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (eid, slug, title.strip(), strap, body, starts_at, ends_at or None,
+           timezone, venue, address, accessibility, contact, capacity,
+           oversell_pct, capacity_mode, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (eid, slug, title.strip(), strap, body, starts_at, ends_at or None, tz,
          venue, address, accessibility, contact, cap_n, oversell,
          mode, db.now(), db.now()))
     db.log(conn, eid, "··", "event created in Turnout")
@@ -199,6 +233,7 @@ def event_page(eid: str, request: Request, tab: str = "event",
             "SELECT * FROM log WHERE event_id = ? ORDER BY id DESC LIMIT 80",
             (ev["id"],)).fetchall(),
         "credentials": service.credentials(conn),
+        "compose": service.compose_links(conn, ev),
         "needs_access": {c["id"]: service.needs_access(conn, c)
                          for c in service.get_channels(conn, ev["id"])},
     })
@@ -211,19 +246,21 @@ def edit_event(eid: str, request: Request, _=Depends(require_organiser),
                venue: str = Form(""), address: str = Form(""),
                accessibility: str = Form(""), contact: str = Form(""),
                capacity: str = Form(""), oversell_pct: str = Form("0"),
-               capacity_mode: str = Form("pool")):
+               capacity_mode: str = Form("pool"),
+               timezone: str = Form("Europe/London")):
     conn = get_conn()
     ev = _event_or_404(conn, eid)
     cap_n = _opt_int(capacity, "the capacity", minimum=0)
     oversell = _opt_int(oversell_pct, "the no-show margin",
                         minimum=0, maximum=OVERSELL_MAX) or 0
-    mode = _one_of(capacity_mode, "the capacity mode", ("pool", "allocated"))
+    mode = _one_of(capacity_mode, "the capacity mode", CAPACITY_MODES)
     conn.execute(
         """UPDATE event SET title=?, strap=?, body=?, starts_at=?, ends_at=?,
-           venue=?, address=?, accessibility=?, contact=?, capacity=?,
+           timezone=?, venue=?, address=?, accessibility=?, contact=?, capacity=?,
            oversell_pct=?, capacity_mode=?, updated_at=? WHERE id=?""",
-        (title.strip(), strap, body, starts_at, ends_at or None, venue, address,
-         accessibility, contact, cap_n, oversell, mode, db.now(), ev["id"]))
+        (title.strip(), strap, body, starts_at, ends_at or None,
+         _timezone(timezone), venue, address, accessibility, contact, cap_n,
+         oversell, mode, db.now(), ev["id"]))
     conn.commit()
     return RedirectResponse(f"/events/{ev['id']}", status_code=303)
 
@@ -461,28 +498,77 @@ def check_access(cid: str, _=Depends(require_organiser)):
 
 # --------------------------------------------------------------- public page
 
+def _ics_text(value: str) -> str:
+    """A TEXT value, escaped the way RFC 5545 asks.
+
+    A comma is a value separator and a semicolon a parameter one, so a venue
+    called "Hall, Main Street" used to split into two values. A newline in a
+    pasted title injected whole properties into the file.
+    """
+    return (str(value or "")
+            .replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+            .replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n"))
+
+
+def _ics_fold(line: str) -> str:
+    """Content lines are limited to 75 octets; longer ones continue indented."""
+    out, raw = [], line.encode()
+    while len(raw) > 73:
+        cut = 73
+        while cut > 1 and (raw[cut] & 0xC0) == 0x80:     # never split a character
+            cut -= 1
+        out.append(raw[:cut].decode())
+        raw = raw[cut:]
+    out.append(raw.decode())
+    return "\r\n ".join(out)
+
+
 @app.get("/l/{slug}.ics")
 def ics(slug: str):
-    """Add to calendar — free, and it stops the 'what time was it again?' emails."""
+    """Add to calendar — free, and it stops the 'what time was it again?' emails.
+
+    The time goes out as UTC with a `Z`, converted from the event's own zone.
+    It used to go out as the typed wall clock with the punctuation stripped,
+    which was both a floating time — 19:00 in London opened as 19:00 wherever
+    the reader was — and, for the commonest case of a `datetime-local` field
+    that submits no seconds, thirteen characters where the format needs fifteen.
+    """
     conn = get_conn()
     ev = service.get_event(conn, slug)
     if ev is None:
         raise HTTPException(404, "no such event")
 
-    def stamp(v: str | None) -> str:
-        return (v or "").replace("-", "").replace(":", "")[:15] or ""
+    def stamp(value: str | None) -> str | None:
+        if not value:
+            return None
+        try:
+            return utc_iso(value, event_timezone(ev)).replace("-", "").replace(":", "")
+        except TimeError:
+            return None
 
+    start = stamp(ev["starts_at"])
+    if start is None:
+        raise HTTPException(409, "this event's start time can't be converted")
     lines = [
-        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Turnout//EN", "BEGIN:VEVENT",
-        f"UID:{ev['id']}@turnout", f"SUMMARY:{ev['title']}",
-        f"DTSTART:{stamp(ev['starts_at'])}",
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Turnout//EN",
+        "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "BEGIN:VEVENT",
+        f"UID:{ev['id']}@turnout",
+        # DTSTAMP is required, and some readers reject a VEVENT without one.
+        f"DTSTAMP:{db.now().replace('-', '').replace(':', '').replace('+0000', 'Z')}",
+        f"SUMMARY:{_ics_text(ev['title'])}",
+        f"DTSTART:{start}",
     ]
-    if ev["ends_at"]:
-        lines.append(f"DTEND:{stamp(ev['ends_at'])}")
-    if ev["venue"] or ev["address"]:
-        lines.append(f"LOCATION:{ev['venue']} {ev['address']}".strip())
+    end = stamp(ev["ends_at"])
+    if end:
+        lines.append(f"DTEND:{end}")
+    if ev["strap"]:
+        lines.append(f"DESCRIPTION:{_ics_text(ev['strap'])}")
+    where = " ".join(x for x in (ev["venue"], ev["address"]) if x)
+    if where:
+        lines.append(f"LOCATION:{_ics_text(where)}")
     lines += ["END:VEVENT", "END:VCALENDAR"]
-    return PlainTextResponse("\r\n".join(lines), media_type="text/calendar")
+    return PlainTextResponse("\r\n".join(_ics_fold(ln) for ln in lines),
+                             media_type="text/calendar")
 
 
 # NOTE: this must stay below the .ics route. A single path segment matches

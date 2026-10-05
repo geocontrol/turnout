@@ -29,6 +29,16 @@
     <label class="f"><span>Ends</span>
       <input name="ends_at" type="datetime-local" value="{{ e.ends_at or '' }}"></label>
   </div>
+  {# The clock time is stored exactly as typed; this is the zone it is read in.
+     Every platform is told the instant in UTC, so without this an event outside
+     Britain went out an hour or more wrong. #}
+  <label class="f"><span>Timezone</span>
+    <select name="timezone">
+      {% for tz in TIMEZONES %}
+        <option value="{{ tz }}" {{ 'selected' if (e.timezone or 'Europe/London') == tz }}>{{ tz }}</option>
+      {% endfor %}
+    </select>
+    <small>The times above are read in this zone.</small></label>
   <div class="row">
     <label class="f"><span>Venue</span>
       <input name="venue" value="{{ e.venue or '' }}" placeholder="Jubilee Hall"></label>

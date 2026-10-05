@@ -30,7 +30,7 @@ ADAPTER_CONFIG = {
 
 # Fields whose change is worth pushing to a platform. Editing a note to self
 # should not generate five API calls.
-PUSHABLE = ["title", "strap", "body", "starts_at", "ends_at",
+PUSHABLE = ["title", "strap", "body", "starts_at", "ends_at", "timezone",
             "venue", "address", "accessibility", "capacity"]
 
 
@@ -106,6 +106,21 @@ def needs_access(conn, channel: dict) -> bool:
 def adapter_for(conn, channel: dict):
     return get(channel["kind"],
                credential_for(conn, channel["kind"], channel.get("credential_id")))
+
+
+def _close(adapter) -> None:
+    """Hand back whatever the adapter is holding.
+
+    One adapter is built per channel per request and the HTTP ones open a
+    connection pool on first use, so without this every publish and every sync
+    leaks one until the collector happens by. Never allowed to fail an
+    operation that has already done its real work.
+    """
+    try:
+        if hasattr(adapter, "close"):
+            adapter.close()
+    except Exception:
+        pass
 
 
 def drift(event: dict) -> list[str]:
@@ -185,6 +200,8 @@ def recheck_listings(conn, event_id: str) -> list[ChannelReport]:
             # A platform being unreachable is not evidence that an event was
             # deleted. Leave everything exactly as it is.
             continue
+        finally:
+            _close(adapter)
         if state is None or state["state"] == "live":
             continue
 
@@ -242,7 +259,10 @@ def publish(conn, event_id: str, channel_ids: list[str] | None = None
             continue
         adapter = adapter_for(conn, ch)
         qty = c.target_quantity_for(ch["id"])
-        res = adapter.publish(event, ch, qty)
+        try:
+            res = adapter.publish(event, ch, qty)
+        finally:
+            _close(adapter)
         _apply(conn, event, ch, res, "live")
         reports.append(ChannelReport(ch["id"], ch["kind"], ch["label"],
                                      CODES.get(ch["kind"], "··"), res))
@@ -277,7 +297,10 @@ def push_update(conn, event_id: str) -> list[ChannelReport]:
                                          CODES.get(ch["kind"], "··"), res))
             continue
         adapter = adapter_for(conn, ch)
-        res = adapter.update(event, ch, c.target_quantity_for(ch["id"]), changed)
+        try:
+            res = adapter.update(event, ch, c.target_quantity_for(ch["id"]), changed)
+        finally:
+            _close(adapter)
         _apply(conn, event, ch, res,
                "closed" if ch["state"] == "closed" else "live")
         reports.append(ChannelReport(ch["id"], ch["kind"], ch["label"],
@@ -301,7 +324,10 @@ def set_open(conn, event_id: str, open_: bool,
         if ch["state"] == "idle":
             continue
         adapter = adapter_for(conn, ch)
-        res = adapter.set_open(event, ch, open_, ch["policy"])
+        try:
+            res = adapter.set_open(event, ch, open_, ch["policy"])
+        finally:
+            _close(adapter)
         _apply(conn, event, ch, res, "live" if open_ else "closed")
         reports.append(ChannelReport(ch["id"], ch["kind"], ch["label"],
                                      CODES.get(ch["kind"], "··"), res))
@@ -331,11 +357,14 @@ def sync_signups(conn, event_id: str) -> list[ChannelReport]:
             reports.append(ChannelReport(ch["id"], ch["kind"], ch["label"],
                                          CODES.get(ch["kind"], "··"), res))
             continue
+        finally:
+            _close(adapter)
 
-        added = updated = 0
+        added = updated = healed = 0
         for r in remote:
             existing = conn.execute(
-                "SELECT id, status FROM signup WHERE channel_id = ? AND external_id = ?",
+                "SELECT id, status, name, email FROM signup "
+                "WHERE channel_id = ? AND external_id = ?",
                 (ch["id"], r.external_id),
             ).fetchone()
             if existing:
@@ -343,6 +372,22 @@ def sync_signups(conn, event_id: str) -> list[ChannelReport]:
                     conn.execute("UPDATE signup SET status = ?, seen_at = ? WHERE id = ?",
                                  (r.status, db.now(), existing["id"]))
                     updated += 1
+                # A name or an email that arrived blank — a platform that was
+                # briefly unreadable, or a guest who filled it in later — is
+                # filled in now. Only ever blank-to-filled: a platform must not
+                # be able to overwrite what an organiser is looking at with
+                # nothing, and `email` is the key the whole merge turns on.
+                patch = {}
+                if r.name and not (existing["name"] or "").strip():
+                    patch["name"] = r.name
+                if r.email and not (existing["email"] or "").strip():
+                    patch["email"] = r.email
+                if patch:
+                    conn.execute(
+                        f"UPDATE signup SET {', '.join(f'{k} = ?' for k in patch)}, "
+                        "seen_at = ? WHERE id = ?",
+                        (*patch.values(), db.now(), existing["id"]))
+                    healed += 1
             else:
                 conn.execute(
                     """INSERT INTO signup (id, event_id, channel_id, external_id,
@@ -353,8 +398,17 @@ def sync_signups(conn, event_id: str) -> list[ChannelReport]:
                 )
                 added += 1
 
-        res = Result.done(f"{added} new, {updated} changed"
-                          if added or updated else "no change")
+        counted = ", ".join(x for x in (
+            f"{added} new" if added else "",
+            f"{updated} changed" if updated else "",
+            f"{healed} filled in" if healed else "",
+        ) if x) or "no change"
+        # A platform that could only give us part of its list has to say so
+        # here. Reporting "no change" for a sold-out event whose sign-ups ran
+        # past the page limit is how a group loses a hundred people quietly.
+        missed = getattr(adapter, "incomplete", "")
+        res = (Result.needs_you(f"{counted} — {missed}") if missed
+               else Result.done(counted))
         db.log(conn, event["id"], CODES.get(ch["kind"], "··"),
                res.message, ch["id"])
         reports.append(ChannelReport(ch["id"], ch["kind"], ch["label"],
@@ -390,7 +444,10 @@ def auto_close_if_full(conn, event_id: str) -> list[ChannelReport]:
         if ch["state"] not in ("live", "drift") or ch["policy"] == "open":
             continue
         adapter = adapter_for(conn, ch)
-        res = adapter.set_open(event, ch, False, ch["policy"])
+        try:
+            res = adapter.set_open(event, ch, False, ch["policy"])
+        finally:
+            _close(adapter)
         _apply(conn, event, ch, res, "closed")
         reports.append(ChannelReport(ch["id"], ch["kind"], ch["label"],
                                      CODES.get(ch["kind"], "··"), res))
@@ -421,6 +478,8 @@ def purge_signups(conn, event_id: str) -> tuple[int, list[ChannelReport]]:
             res = adapter.delete_signups(event, ch)
         except Exception as exc:
             res = Result.failed(str(exc))
+        finally:
+            _close(adapter)
         db.log(conn, event["id"], CODES.get(ch["kind"], "··"), res.message, ch["id"])
         reports.append(ChannelReport(ch["id"], ch["kind"], ch["label"],
                                      CODES.get(ch["kind"], "··"), res))
@@ -432,10 +491,31 @@ def people(conn, event_id: str):
     return merge_people(conn, event_id)
 
 
+def compose_links(conn, event: dict) -> dict[str, str]:
+    """Pre-filled composer addresses, per channel, for platforms with one.
+
+    `NOTES["facebook"]` promises "Turnout prepares the text and hands you the
+    composer", and the adapter has built that address all along — but it came
+    back on `Result.data`, which `_apply` filters against ADAPTER_CONFIG, so it
+    was thrown away every time and never reached a page. This is the promise,
+    kept.
+    """
+    out: dict[str, str] = {}
+    for ch in get_channels(conn, event["id"]):
+        adapter = adapter_for(conn, ch)
+        try:
+            if hasattr(adapter, "compose_url"):
+                out[ch["id"]] = adapter.compose_url(event)
+        finally:
+            _close(adapter)
+    return out
+
+
 def capability_rows(kind: str) -> list[tuple[str, str, str]]:
     labels = [("create", "Put the event up"), ("update", "Push edits"),
               ("capacity", "Hold a limit"), ("waitlist", "Waiting list"),
-              ("close", "Close sign-ups"), ("read_signups", "Read sign-ups back"),
+              ("close", "Close sign-ups"), ("cancel", "Call it off"),
+              ("read_signups", "Read sign-ups back"),
               ("emails", "Give email addresses")]
     words = {"yes": "yes", "partial": "partly", "no": "no", "manual": "by hand"}
     return [(lbl, capability(kind, k), words[capability(kind, k)]) for k, lbl in labels]

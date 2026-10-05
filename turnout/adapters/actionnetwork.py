@@ -43,7 +43,8 @@ import re
 
 import httpx
 
-from .base import RemoteSignup, Result, register, zoned_iso
+from .base import (HttpError, RemoteSignup, Result, event_timezone,
+                   redact, register, zoned_iso)
 
 BASE = "https://actionnetwork.org/api/v2"
 
@@ -57,6 +58,7 @@ STATUS = {
     "attended": "going",
     "tentative": "going",
     "needs action": "going",
+    "needs_action": "going",     # OSDI spells it with an underscore
     "declined": "cancelled",
 }
 
@@ -64,6 +66,7 @@ STATUS = {
 # attendance costs a further call to read the person, so this is 500 RSVPs and
 # up to 520 requests. Well past the size of any meeting in a hall.
 PAGES = 20
+PER_PAGE = 25                   # Action Network's enforced maximum
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
                    re.I)
@@ -83,6 +86,9 @@ class ActionNetworkAdapter:
         self.config = cfg
         self._client = client
         self._people: dict[str, dict] = {}      # per-call cache, not persisted
+        self.unreadable = 0                     # people this pass could not read
+        self.last_person_error = ""
+        self.incomplete = ""
 
     # ---------------------------------------------------------------- http
 
@@ -104,19 +110,14 @@ class ActionNetworkAdapter:
                 msg = body.get("error") or body.get("message") or r.text
             except Exception:
                 msg = r.text[:300]
-            raise RuntimeError(f"{r.status_code}: {self._redact(str(msg))}")
+            raise HttpError(r.status_code, redact(str(msg), self.token))
         return r.json() if r.content else {}
 
-    def _redact(self, msg: str) -> str:
-        """Keep the key out of the message.
-
-        Action Network answers a bad key with `API Key invalid or not present
-        <the key>`, and every adapter message is written to the event log and
-        shown in the interface. A token that leaks into a log the group later
-        pastes into a support email is a real incident, so it never gets that
-        far.
-        """
-        return msg.replace(self.token, "…") if self.token else msg
+    def close(self) -> None:
+        """Give the connection pool back; one is built per channel per request."""
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
     def check(self) -> str:
         """That the key works, and roughly what it is pointed at.
@@ -144,15 +145,27 @@ class ActionNetworkAdapter:
         want = _canonical(url)
         if not want:
             return None
+        self.searched = 0
+        self.ran_out = False
         page = 1
         while page <= PAGES:
-            data = self._call("GET", "/events", params={"page": page})
-            for ev in (data.get("_embedded") or {}).get("osdi:events", []):
+            # 25 is Action Network's enforced maximum and also its default, but
+            # asking makes the arithmetic in `searched` true rather than assumed.
+            data = self._call("GET", "/events",
+                              params={"page": page, "per_page": PER_PAGE})
+            events = (data.get("_embedded") or {}).get("osdi:events", [])
+            self.searched += len(events)
+            for ev in events:
                 if _canonical(ev.get("browser_url")) == want:
                     return ev
-            if page >= (data.get("total_pages") or 1):
+            total = data.get("total_pages") or 1
+            if page >= total:
                 return None
             page += 1
+        # Stopped at the page limit with events still unread. This is not the
+        # same answer as "it is not there", and saying so stopped an organiser
+        # being sent to re-check credentials that were fine.
+        self.ran_out = True
         return None
 
     # ------------------------------------------------------------- payload
@@ -165,7 +178,7 @@ class ActionNetworkAdapter:
         ignored for the group that owns the event, which is worse — it would
         look like it worked.
         """
-        tz = event.get("timezone") or "Europe/London"
+        tz = event_timezone(event)
         body = {
             "title": event["title"],
             "description": _html(event),
@@ -207,6 +220,13 @@ class ActionNetworkAdapter:
         except Exception as exc:
             return Result.failed(str(exc))
         if found is None:
+            if getattr(self, "ran_out", False):
+                return Result.needs_you(
+                    f"searched the most recent {self.searched} events on this "
+                    "list and didn't reach that one — this group has more than "
+                    "Turnout will walk through. Paste the event's API address "
+                    "instead (the one with /api/v2/events/ in it) and it will "
+                    "be found directly.")
             return Result.needs_you(
                 "couldn't find that event under this API key. Check the "
                 "address, and that the key belongs to the group that owns "
@@ -256,22 +276,50 @@ class ActionNetworkAdapter:
         if not eid:
             return []
         out: list[RemoteSignup] = []
+        self.incomplete = ""
+        self.unreadable = 0
+        nameless = 0
         page = 1
         while page <= PAGES:
-            data = self._call("GET", f"/events/{eid}/attendances",
-                              params={"page": page})
+            try:
+                data = self._call("GET", f"/events/{eid}/attendances",
+                                  params={"page": page, "per_page": PER_PAGE})
+            except Exception as exc:
+                if not out:
+                    raise
+                self.incomplete = f"stopped early after {len(out)}: {exc}"
+                return out
             for a in (data.get("_embedded") or {}).get("osdi:attendances", []):
                 person = self._person(a)
+                # The id is what an RSVP is matched on between syncs; an empty
+                # one made every unidentifiable attendance the same row.
+                ident = _an_id(a)
+                if not ident:
+                    nameless += 1
+                    continue
                 out.append(RemoteSignup(
-                    external_id=_an_id(a) or "",
+                    external_id=ident,
                     name=_name(person),
                     email=_email(person),
                     status=STATUS.get((a.get("status") or "").lower(), "going"),
                     created_at=a.get("created_date"),
                 ))
-            if page >= (data.get("total_pages") or 1):
+            total = data.get("total_pages") or 1
+            if page >= total:
                 break
             page += 1
+        else:
+            self.incomplete = (f"read the first {len(out)} and there are more — "
+                               f"Turnout stops at {PAGES} pages of {PER_PAGE}")
+        notes = [n for n in (
+            self.incomplete,
+            (f"{self.unreadable} name(s) couldn't be read this time and will be "
+             f"filled in on the next fetch ({self.last_person_error})"
+             if self.unreadable else ""),
+            (f"{nameless} RSVP(s) came back with no identifier and were skipped"
+             if nameless else ""),
+        ) if n]
+        self.incomplete = "; ".join(notes)
         return out
 
     def _person(self, attendance: dict) -> dict:
@@ -292,8 +340,16 @@ class ActionNetworkAdapter:
         if pid not in self._people:
             try:
                 self._people[pid] = self._call("GET", f"/people/{pid}")
-            except Exception:
-                self._people[pid] = {}
+            except Exception as exc:
+                # Deliberately not cached. Caching the empty answer meant one
+                # transient 500 among five hundred person calls left that RSVP
+                # permanently nameless: the sign-up row is created on the first
+                # sync and later syncs only ever touched its status, so the name
+                # and email address were never filled in. Leaving it uncached
+                # lets the next sync heal it.
+                self.unreadable += 1
+                self.last_person_error = str(exc)
+                return {}
         return self._people[pid]
 
     def delete_signups(self, event: dict, channel: dict) -> Result:
