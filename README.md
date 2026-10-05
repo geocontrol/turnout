@@ -79,9 +79,10 @@ have to read past seven others to find it.
 - **A platform already on an event can still be re-added to that event**, so a
   channel removed by accident is not unrecoverable.
 
-Note that the typed-in link is off by default and `README` calls it the main
-path for a group with no budget — if that is your audience, turn it back on
-first. One tick.
+The typed-in link is off deliberately, not as an oversight: the groups this is
+for are expected to use Eventbrite, and some of them Meetup and Luma, rather
+than to put a page up themselves and paste the address back. It is a tick away
+if that changes.
 
 ## The three steps, and what each gets you
 
@@ -89,10 +90,13 @@ first. One tick.
 every place it should appear and paste in addresses you made yourself. You
 get a public page listing all of them, a QR code, and a calendar file.
 
-This works with **no API access to anything**. For a group with no budget it
-may be all they ever use, so it is built as the main path rather than a
-fallback. The printed URL never changes, which means a poster stays correct
-when you add a platform later.
+This works with **no API access to anything**, and it is how every platform
+Turnout cannot drive yet behaves — so it stays a first-class path in the code
+rather than a placeholder. It is **switched off by default** on the settings
+screen, because the groups this is for are expected to publish through
+Eventbrite rather than to make a page themselves; turn it on there if yours
+would. The printed URL never changes either way, which means a poster stays
+correct when you add a platform later.
 
 **2 — Eventbrite.** Add a private token and Turnout creates the listing
 itself: draft, free ticket class, publish. Edits push through. Closing
