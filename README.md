@@ -31,8 +31,33 @@ accounts, no API tokens, no atproto identity.
 | `/l/{slug}/qr.svg` | QR for the poster |
 | `/l/{slug}.ics` | add to calendar |
 
-Set `TURNOUT_TOKEN` to require a token on the organiser routes. The public
-page never checks it.
+Set `TURNOUT_TOKEN` to require a token on the organiser routes, then sign in
+at `/app/enter`. The public page never checks it.
+
+If you serve on another port, set `TURNOUT_PORT` to match — it is what arrives
+in the `Host` header, and a request that doesn't match is refused. Behind a
+reverse proxy, name it in `TURNOUT_HOSTS`.
+
+## Localhost is not a security boundary
+
+Binding to 127.0.0.1 keeps other machines out. It does nothing about the
+organiser's own browser, which will send requests to 127.0.0.1 on behalf of any
+page they happen to be reading — and these forms are authenticated with a
+cookie, so those requests would arrive authenticated. `POST
+/events/{id}/purge` deletes every sign-up Turnout holds.
+
+`turnout/localguard.py` sits in front of everything and asks three questions:
+the `Host` must be one of ours, so a name somebody else controls that resolves
+to 127.0.0.1 is refused; an unsafe method must not have come from another site,
+by `Origin` and `Sec-Fetch-Site`; and in desktop mode the caller must hold the
+per-install token, because other software on the same machine can reach
+127.0.0.1 too. The sign-in cookie is `HttpOnly` and `SameSite=strict`, which is
+a second answer to the same question.
+
+What it does not catch, said plainly: a request with no `Origin` and no
+`Sec-Fetch-Site` at all is let through. Every browser in use sends `Origin` on
+a cross-origin form post, so what is left is a script or a command line — which
+this never kept out, and for which `TURNOUT_TOKEN` is the answer.
 
 ## The three steps, and what each gets you
 
@@ -170,6 +195,7 @@ turnout/
   merge.py        identity merging and merge suggestions
   service.py      publish, push, close, sync, promote, purge
   main.py         HTTP: organiser app + public page
+  localguard.py   Host, cross-site and token checks in front of all of it
   adapters/
     base.py       capability matrix, Result type, shared UTC conversion
     manual.py     typed-in links, and assisted Facebook
@@ -179,7 +205,8 @@ turnout/
     actionnetwork.py  reads RSVPs back out of the group's own list
   templates/      base, index, event, list; _fields.html is the event's own
                   fields, rendered by both the start form and the event page
-tests/            111 tests, no network
+tests/            148 tests, no network
+                  test_localguard.py is the guard on its own
 ```
 
 ## Status

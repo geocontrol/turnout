@@ -16,6 +16,7 @@ import csv
 import io
 import json
 import os
+import secrets
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
@@ -27,6 +28,7 @@ from . import db, service
 from .adapters import (ACCESS_FIELDS, CODES, IMPLEMENTED, KINDS, NAMES,
                        NEEDS_ACCESS, NOTES, can, capability, get)
 from .adapters.base import TimeError, event_timezone, utc_iso
+from .localguard import LocalGuard, configured_hosts
 from .merge import suggest_merges, to_csv_rows
 
 HERE = os.path.dirname(__file__)
@@ -43,6 +45,21 @@ app = FastAPI(title="Turnout", docs_url=None, redoc_url=None)
 _conn = None
 TOKEN = os.environ.get("TURNOUT_TOKEN")
 
+# The port the browser will be using, which is what arrives in the Host header.
+# Set it if you serve on anything else, or every request answers "bad host".
+PORT = int(os.environ.get("TURNOUT_PORT") or 8100)
+
+# Desktop mode will generate one of these per install and hand it to the
+# browser; other software on the same machine can reach 127.0.0.1 too.
+LOCAL_TOKEN = os.environ.get("TURNOUT_LOCAL_TOKEN")
+
+# Localhost is not a security boundary. The organiser's browser will send
+# requests to 127.0.0.1 for any page they happen to be reading, and these forms
+# are authenticated with a cookie, so without this a hostile page could fire
+# /events/{id}/purge and delete every sign-up Turnout holds.
+app.add_middleware(LocalGuard, port=PORT, token=LOCAL_TOKEN,
+                   hosts=configured_hosts(PORT))
+
 
 def get_conn():
     global _conn
@@ -51,15 +68,71 @@ def get_conn():
     return _conn
 
 
+class NotSignedIn(Exception):
+    """No valid organiser token on a route that needs one."""
+
+
+@app.exception_handler(NotSignedIn)
+def _not_signed_in(request: Request, exc: NotSignedIn) -> Response:
+    """Send a browser to the sign-in form; answer anything else plainly."""
+    if request.method in ("GET", "HEAD"):
+        return RedirectResponse(
+            f"/app/enter?next={quote(request.url.path)}", status_code=303)
+    return PlainTextResponse("not signed in", status_code=401)
+
+
 def require_organiser(request: Request):
     """Organiser routes only. The public link list never calls this."""
     if not TOKEN:
         return True
     supplied = (request.headers.get("authorization", "").removeprefix("Bearer ").strip()
                 or request.cookies.get("turnout_token", ""))
-    if supplied != TOKEN:
-        raise HTTPException(401, "not signed in")
+    # Constant time, because a token is compared on every single request and
+    # the early-exit of `!=` leaks its length and then its content.
+    if not supplied or not secrets.compare_digest(supplied, TOKEN):
+        raise NotSignedIn()
     return True
+
+
+@app.get("/app/enter", response_class=HTMLResponse)
+def enter(request: Request, next: str = "/"):
+    """The sign-in form.
+
+    `TURNOUT_TOKEN` used to be settable and then unusable: nothing in the app
+    ever wrote the cookie `require_organiser` reads, so the only ways in were a
+    Bearer header or hand-editing cookies in developer tools.
+    """
+    if not TOKEN:
+        return RedirectResponse(next or "/", status_code=303)
+    return templates.TemplateResponse(request, "enter.html",
+                                      {"next": next, "failed": False})
+
+
+@app.post("/app/enter")
+def do_enter(request: Request, token: str = Form(""), next: str = Form("/")):
+    if not TOKEN:
+        return RedirectResponse("/", status_code=303)
+    if not token or not secrets.compare_digest(token.strip(), TOKEN):
+        return templates.TemplateResponse(
+            request, "enter.html", {"next": next, "failed": True},
+            status_code=401)
+    response = RedirectResponse(next if next.startswith("/") else "/",
+                                status_code=303)
+    response.set_cookie(
+        "turnout_token", TOKEN,
+        httponly=True,          # no script needs it, so no script may read it
+        samesite="strict",      # never sent on a request another site started
+        secure=request.url.scheme == "https",
+        max_age=60 * 60 * 24 * 30,
+    )
+    return response
+
+
+@app.post("/app/leave")
+def leave():
+    response = RedirectResponse("/app/enter", status_code=303)
+    response.delete_cookie("turnout_token")
+    return response
 
 
 def _event_or_404(conn, key: str) -> dict:

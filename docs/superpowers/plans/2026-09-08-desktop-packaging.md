@@ -335,7 +335,26 @@ Dock icon. Development and Docker are deliberately unchanged."
 
 ---
 
-### Task 2: Make localhost safe
+### Task 2: Make localhost safe — DONE (2026-10-05)
+
+**Done ahead of the rest of this plan**, because the hole it closes was open in
+the Docker deployment too, not only in a future desktop build. Three
+differences from the design below, all additive:
+
+- `LocalGuard` takes an optional `hosts` set, and `configured_hosts(port)`
+  reads `TURNOUT_HOSTS` — a reverse proxy passes its own name through and no
+  amount of guessing in `allowed_hosts` will find it.
+- `allowed_hosts` includes the bare names for port 80 only, which is the one
+  case a browser omits the port from the header.
+- An `Origin` of the literal string `null` is refused rather than accepted:
+  `urlparse("null").netloc` is `""`, so the design's check happened to get
+  this right, but only by accident and not visibly.
+
+It is **already wired into `main.py`** (Task 5's step, pulled forward with it)
+and `require_organiser` now uses `secrets.compare_digest`. `/app/enter` is a
+real sign-in form: `TURNOUT_TOKEN` was previously settable and then unusable,
+because nothing ever wrote the cookie it reads. `docker-compose.yml` binds
+127.0.0.1 rather than every interface.
 
 **Files:**
 - Create: `turnout/localguard.py`

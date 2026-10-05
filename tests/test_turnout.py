@@ -662,12 +662,17 @@ def test_action_network_purge_says_the_rsvps_are_beyond_reach():
 # ------------------------------------------------------ the whole first page
 
 def _client(conn, monkeypatch):
-    """The app, talking to the test database. In-process, no network."""
+    """The app, talking to the test database. In-process, no network.
+
+    The base URL is a real one the guard will answer to: LocalGuard checks the
+    Host header on every request, and TestClient's default `testserver` is
+    exactly the kind of name it exists to refuse.
+    """
     from fastapi.testclient import TestClient
     from turnout import main
 
     monkeypatch.setattr(main, "_conn", conn)
-    return TestClient(main.app)
+    return TestClient(main.app, base_url=f"http://127.0.0.1:{main.PORT}")
 
 
 def test_every_option_for_creating_an_event_is_on_the_first_page(conn, monkeypatch):
@@ -1653,3 +1658,102 @@ def test_every_http_adapter_gives_its_connection_pool_back():
             adapter.client                      # force the pool open
             adapter.close()
             assert adapter._client is None, kind
+
+
+# ------------------------------------------- signing in, and the hostile page
+#                                             driving the organiser's browser
+
+def test_the_organiser_token_can_actually_be_signed_in_with(conn, monkeypatch):
+    """It was settable and then unusable.
+
+    Nothing in the app ever wrote the cookie `require_organiser` reads, so the
+    only ways in were a Bearer header or hand-editing cookies in developer
+    tools. A token nobody can use is a token nobody sets.
+    """
+    from turnout import main
+
+    monkeypatch.setattr(main, "TOKEN", "s3cret")
+    client = _client(conn, monkeypatch)
+
+    # a browser is sent to the form, and told where it was going
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/app/enter?next=/"
+    assert client.get("/app/enter").status_code == 200
+
+    assert client.post("/app/enter", data={"token": "wrong"},
+                       follow_redirects=False).status_code == 401
+
+    r = client.post("/app/enter", data={"token": "s3cret", "next": "/"},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    cookie = r.headers["set-cookie"]
+    assert "HttpOnly" in cookie            # no script needs it
+    assert "SameSite=strict" in cookie     # never sent on another site's request
+    assert client.get("/").status_code == 200
+
+    client.post("/app/leave", headers={"origin": f"http://127.0.0.1:{main.PORT}"},
+                follow_redirects=False)
+    assert client.get("/", follow_redirects=False).status_code == 303
+
+
+def test_a_token_route_answers_a_script_plainly_rather_than_redirecting(conn, monkeypatch):
+    from turnout import main
+
+    monkeypatch.setattr(main, "TOKEN", "s3cret")
+    r = _client(conn, monkeypatch).post(
+        "/events", data={"title": "T", "starts_at": "2026-10-01T19:00"},
+        follow_redirects=False)
+    assert r.status_code == 401
+
+
+def test_the_public_page_never_asks_for_the_token(conn, monkeypatch):
+    """It is the address printed on a leaflet."""
+    from turnout import main
+
+    monkeypatch.setattr(main, "TOKEN", "s3cret")
+    client = _client(conn, monkeypatch)
+    slug = conn.execute("SELECT slug FROM event WHERE id = 'E'").fetchone()["slug"]
+    for path in (f"/l/{slug}", f"/l/{slug}.ics", f"/l/{slug}/qr.svg", "/healthz"):
+        assert client.get(path).status_code == 200, path
+
+
+@pytest.mark.parametrize("headers,why", [
+    ({"origin": "https://evil.example.com"}, "a hostile page"),
+    ({"sec-fetch-site": "cross-site"}, "a browser saying so itself"),
+    ({"origin": "null"}, "a form posted from a file:// page"),
+])
+def test_another_site_cannot_delete_every_signup(conn, monkeypatch, headers, why):
+    """The attack this guard exists for.
+
+    `/events/{id}/purge` deletes every sign-up Turnout holds, and the forms are
+    authenticated with a cookie — so any page the organiser had open could fire
+    it, from %s.
+    """
+    add(conn, "C1", "1", "Priya Raman", "p.raman@example.org")
+    r = _client(conn, monkeypatch).post(
+        "/events/E/purge", data={"confirm": "DELETE"}, headers=headers,
+        follow_redirects=False)
+
+    assert r.status_code == 403
+    assert conn.execute("SELECT COUNT(*) AS n FROM signup").fetchone()["n"] == 1
+
+
+def test_the_organisers_own_form_still_posts(conn, monkeypatch):
+    from turnout import main
+
+    add(conn, "C1", "1", "Priya Raman", "p.raman@example.org")
+    r = _client(conn, monkeypatch).post(
+        "/events/E/purge", data={"confirm": "DELETE"},
+        headers={"origin": f"http://127.0.0.1:{main.PORT}"}, follow_redirects=False)
+
+    assert r.status_code == 303
+    assert conn.execute("SELECT COUNT(*) AS n FROM signup").fetchone()["n"] == 0
+
+
+def test_a_name_that_is_not_ours_is_refused_before_anything_else(conn, monkeypatch):
+    """DNS rebinding, on the real app rather than a throwaway one."""
+    client = _client(conn, monkeypatch)
+    assert client.get("/", headers={"host": "evil.example.com:8100"}).status_code == 400
+    slug = conn.execute("SELECT slug FROM event WHERE id = 'E'").fetchone()["slug"]
+    assert client.get(f"/l/{slug}",
+                      headers={"host": "evil.example.com:8100"}).status_code == 400
