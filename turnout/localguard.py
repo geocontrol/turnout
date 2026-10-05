@@ -79,6 +79,7 @@ class LocalGuard(BaseHTTPMiddleware):
     def __init__(self, app, port: int, token: str | None = None,
                  hosts: set[str] | None = None) -> None:
         super().__init__(app)
+        self.port = port
         self.hosts = hosts if hosts is not None else configured_hosts(port)
         self.token = token
 
@@ -93,11 +94,40 @@ class LocalGuard(BaseHTTPMiddleware):
             return False
         return urlparse(origin).netloc.lower() in self.hosts
 
+    def _bad_host(self, request: Request, host: str) -> Response:
+        """Say nothing to a stranger, and something useful on this machine.
+
+        A terse "bad host" is no use at all to somebody who has just started
+        the server on another port and cannot tell a misconfiguration from a
+        bug — which is most of the people who will ever see this.
+
+        A loopback client address means the request came from this machine. That
+        is usually the operator, but it is also where a rebinding page's request
+        comes from, so this is not a trust decision: what it discloses is the
+        port the caller already connected to and three names for localhost that
+        anybody could have guessed. Everything actually worth keeping back — any
+        name from TURNOUT_HOSTS, which is the only entry here that is not
+        predictable — is left out for exactly that reason.
+        """
+        client = request.client.host if request.client else ""
+        if client not in ("127.0.0.1", "::1", "localhost"):
+            return PlainTextResponse("bad host", status_code=400)
+        # Only the predictable names. Anything from TURNOUT_HOSTS is left out.
+        plain = sorted(allowed_hosts(self.port))
+        extra = len(self.hosts) - len(set(plain) & self.hosts)
+        return PlainTextResponse(
+            f"Turnout is not expecting the address {host!r}.\n\n"
+            f"It answers to: {', '.join(plain)}"
+            + (f" (and {extra} name(s) from TURNOUT_HOSTS)" if extra else "")
+            + "\n\nIf you are serving on another port, set TURNOUT_PORT to "
+            "match it.\nBehind a reverse proxy, name it in TURNOUT_HOSTS "
+            "(comma separated).\n",
+            status_code=400)
+
     async def dispatch(self, request: Request, call_next) -> Response:
         host = request.headers.get("host", "").lower()
         if host not in self.hosts:
-            # Deliberately says nothing about what would have been accepted.
-            return PlainTextResponse("bad host", status_code=400)
+            return self._bad_host(request, host)
 
         path = request.url.path
         public = path.startswith(PUBLIC_PREFIXES)

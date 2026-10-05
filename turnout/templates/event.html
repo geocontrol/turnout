@@ -235,7 +235,9 @@
       <div class="row">
         <label class="f"><span>Which one</span>
           <select name="kind">
-            {% for k in KINDS %}
+            {# Only what this installation offers, plus anything already on this
+               event, so a channel removed by accident can be put back. #}
+            {% for k in selectable %}
             <option value="{{ k }}">{{ NAMES[k] }}{% if k not in IMPLEMENTED %} — link only for now{% endif %}</option>
             {% endfor %}
           </select></label>

@@ -521,6 +521,21 @@ def capability_rows(kind: str) -> list[tuple[str, str, str]]:
     return [(lbl, capability(kind, k), words[capability(kind, k)]) for k, lbl in labels]
 
 
+def selectable_kinds(conn, event_id: str | None = None) -> list[str]:
+    """Platforms that may be added, which is what is switched on.
+
+    Plus any already on this event, so a channel removed by accident can be put
+    back even if the platform has since been switched off.
+    """
+    from . import settings
+    from .adapters import KINDS
+
+    allowed = set(settings.enabled_kinds(conn))
+    if event_id:
+        allowed |= {c["kind"] for c in get_channels(conn, event_id)}
+    return [k for k in KINDS if k in allowed]
+
+
 def add_channel(conn, event_id: str, kind: str, label: str = "",
                 url: str = "", allocation: int | None = None,
                 policy: str = "waitlist") -> str:
@@ -545,22 +560,32 @@ def add_channel(conn, event_id: str, kind: str, label: str = "",
     return cid
 
 
-def publishing_options(conn) -> list[dict]:
+def publishing_options(conn, kinds: list[str] | None = None) -> list[dict]:
     """What each platform can do for this installation, right now.
 
     The capability matrix says what a platform is capable of; this says what
     is actually available today given what has been built and what access has
     been saved. The home screen shows it so nobody discovers the limit
     halfway through composing an event.
+
+    `kinds` is the platforms this installation has switched on, defaulting to
+    whatever the settings say. A platform that is switched off but still has
+    channels on an event is included anyway, marked `off`: hiding it would mean
+    the home screen understating what is actually live, and a listing with a
+    poster pointing at it is the last thing to go quiet about.
     """
+    from . import settings
     from .adapters import IMPLEMENTED, KINDS, NAMES, NEEDS_ACCESS, NOTES
 
     saved = {c["kind"] for c in credentials(conn)}
     in_use = {r["kind"]: r["n"] for r in conn.execute(
         "SELECT kind, COUNT(*) AS n FROM channel GROUP BY kind")}
+    enabled = settings.enabled_kinds(conn) if kinds is None else list(kinds)
 
     out = []
     for kind in KINDS:
+        if kind not in enabled and not in_use.get(kind):
+            continue
         caps_are_promises = False
         if kind not in IMPLEMENTED:
             rank, state, tag = 3, "idle", "not built yet"
@@ -596,9 +621,19 @@ def publishing_options(conn) -> list[dict]:
             rank, state, tag = 1, "drift", "needs access"
             summary = ("Add access and Turnout takes it over. Until then it "
                        "behaves like a link you manage yourself.")
+        off = kind not in enabled
+        if off:
+            # Switched off, but an event still uses it. Sorted last and named
+            # as retired rather than dropped from the page.
+            rank, state = 4, "idle"
+            tag = "switched off"
+            summary = ("Not offered on this installation any more, but still in "
+                       "use below. Existing channels keep working; turn it back "
+                       "on under Settings to add more.")
         out.append({
             "kind": kind, "name": NAMES[kind], "code": CODES.get(kind, "··"),
             "rank": rank, "state": state, "tag": tag, "summary": summary,
+            "off": off,
             "note": NOTES.get(kind, ""),
             "can_add_access": (kind in IMPLEMENTED and kind in NEEDS_ACCESS
                                and kind not in saved),

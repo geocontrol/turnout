@@ -337,6 +337,11 @@ def test_removing_access_leaves_channels_intact(conn):
 
 
 def test_home_screen_says_what_publishing_is_actually_available(conn):
+    from turnout import settings
+    from turnout.adapters import KINDS
+
+    settings.set_enabled_kinds(conn, KINDS)      # this test is about all of them
+
     """The home screen describes this installation, not the capability matrix.
 
     An unbuilt adapter must never offer an access form, and a platform whose
@@ -683,10 +688,18 @@ def test_every_option_for_creating_an_event_is_on_the_first_page(conn, monkeypat
                   "address", "accessibility", "capacity", "oversell_pct",
                   "capacity_mode", "contact"):
         assert f'name="{field}"' in page, field
-    # and every platform, tickable, with an address box for one already made
-    for kind in KINDS:
+    # and every platform this installation offers, tickable, with an address
+    # box for one the organiser already made themselves
+    from turnout import settings
+
+    offered = settings.enabled_kinds(conn)
+    assert offered, "a fresh installation has to offer something"
+    for kind in offered:
         assert f'name="kinds" value="{kind}"' in page, kind
         assert f'name="url_{kind}"' in page, kind
+    # and nothing it does not offer
+    for kind in set(KINDS) - set(offered):
+        assert f'name="kinds" value="{kind}"' not in page, kind
 
 
 def test_one_submit_makes_the_event_and_the_places_it_goes(conn, monkeypatch):
@@ -699,8 +712,8 @@ def test_one_submit_makes_the_event_and_the_places_it_goes(conn, monkeypatch):
         "address": "2 High Street", "accessibility": "Step-free",
         "contact": "hello@union.org", "capacity": "120", "oversell_pct": "20",
         "capacity_mode": "allocated",
-        "kinds": ["eventbrite", "manual"],
-        "url_manual": "https://example.org/our-page",
+        "kinds": ["eventbrite", "luma"],
+        "url_luma": "https://example.org/our-page",
     }, follow_redirects=False)
 
     ev = dict(conn.execute(
@@ -711,21 +724,20 @@ def test_one_submit_makes_the_event_and_the_places_it_goes(conn, monkeypatch):
 
     made = {r["kind"]: dict(r) for r in conn.execute(
         "SELECT * FROM channel WHERE event_id = ?", (ev["id"],))}
-    assert set(made) == {"eventbrite", "manual"}
-    # an address typed in is already live; there is nothing left to do to it
-    assert made["manual"]["state"] == "live"
+    assert set(made) == {"eventbrite", "luma"}
+    assert made["luma"]["url"] == "https://example.org/our-page"
     assert made["eventbrite"]["state"] == "idle"
 
 
 def test_creating_ignores_a_platform_turnout_does_not_know(conn, monkeypatch):
     client = _client(conn, monkeypatch)
     client.post("/events", data={"title": "Quiet one", "starts_at": "2026-10-02T19:00",
-                                 "kinds": ["manual", "not-a-platform"]})
+                                 "kinds": ["eventbrite", "not-a-platform"]})
 
     ev = dict(conn.execute("SELECT * FROM event WHERE title = 'Quiet one'").fetchone())
     kinds = [r["kind"] for r in conn.execute(
         "SELECT * FROM channel WHERE event_id = ?", (ev["id"],))]
-    assert kinds == ["manual"]
+    assert kinds == ["eventbrite"]
 
 
 # ------------------------------------------------ publishing twice, and what
@@ -1757,3 +1769,144 @@ def test_a_name_that_is_not_ours_is_refused_before_anything_else(conn, monkeypat
     slug = conn.execute("SELECT slug FROM event WHERE id = 'E'").fetchone()["slug"]
     assert client.get(f"/l/{slug}",
                       headers={"host": "evil.example.com:8100"}).status_code == 400
+
+
+# --------------------------------- which platforms this installation offers
+
+def test_a_fresh_installation_offers_the_five_that_were_asked_for(conn):
+    """A group that uses one platform shouldn't read past seven others."""
+    from turnout import settings
+
+    assert settings.enabled_kinds(conn) == [
+        "eventbrite", "luma", "tickettailor", "actionnetwork", "meetup"]
+    for hidden in ("manual", "atproto", "facebook"):
+        assert not settings.is_enabled(conn, hidden)
+
+
+def test_turning_everything_off_is_a_real_answer_not_an_unset_one(conn):
+    """An empty list must not be mistaken for "never configured" and reset."""
+    from turnout import settings
+
+    settings.set_enabled_kinds(conn, [])
+    assert settings.enabled_kinds(conn) == []
+    settings.set_enabled_kinds(conn, ["luma"])
+    assert settings.enabled_kinds(conn) == ["luma"]
+
+
+def test_the_settings_screen_toggles_them(conn, monkeypatch):
+    from turnout import settings
+
+    client = _client(conn, monkeypatch)
+    assert client.get("/settings").status_code == 200
+
+    client.post("/settings", data={"platforms": ["manual", "eventbrite"]},
+                headers={"origin": "http://127.0.0.1:8100"}, follow_redirects=False)
+    assert settings.enabled_kinds(conn) == ["eventbrite", "manual"]
+
+    page = client.get("/").text
+    assert 'name="kinds" value="manual"' in page
+    assert 'name="kinds" value="luma"' not in page
+
+
+def test_an_unknown_platform_cannot_be_switched_on(conn, monkeypatch):
+    from turnout import settings
+
+    _client(conn, monkeypatch).post(
+        "/settings", data={"platforms": ["luma", "myspace"]},
+        headers={"origin": "http://127.0.0.1:8100"}, follow_redirects=False)
+    assert settings.enabled_kinds(conn) == ["luma"]
+
+
+def test_a_platform_that_is_off_cannot_be_added_to_an_event(conn, monkeypatch):
+    """Hidden has to mean unavailable, or hiding it was decoration."""
+    client = _client(conn, monkeypatch)
+    r = client.post("/events/E/channels", data={"kind": "facebook"},
+                    headers={"origin": "http://127.0.0.1:8100"},
+                    follow_redirects=False)
+    assert r.status_code == 400
+    assert "Settings" in r.json()["detail"]
+
+
+def test_ticking_a_platform_that_is_off_creates_nothing(conn, monkeypatch):
+    """The create form posts a list of names; it is not the authority on them."""
+    _client(conn, monkeypatch).post(
+        "/events", data={"title": "Sneaky", "starts_at": "2026-10-02T19:00",
+                         "kinds": ["facebook", "luma"]},
+        headers={"origin": "http://127.0.0.1:8100"}, follow_redirects=False)
+
+    ev = conn.execute("SELECT id FROM event WHERE title = 'Sneaky'").fetchone()
+    kinds = [r["kind"] for r in conn.execute(
+        "SELECT kind FROM channel WHERE event_id = ?", (ev["id"],))]
+    assert kinds == ["luma"]
+
+
+# ------------------- and what switching one off must never do to a live event
+
+def test_switching_a_platform_off_leaves_its_existing_channels_alone(conn):
+    """A listing with a poster pointing at it is not a settings decision.
+
+    The fixture has a channel on atproto. Switching atproto off must not touch
+    its address, its sign-ups, or its place on the public page.
+    """
+    from turnout import settings
+
+    add(conn, "C3", "1", "Sohail Ahmed", "s.ahmed@example.org")
+    conn.execute("UPDATE channel SET url = 'https://atmo.rsvp/x' WHERE id = 'C3'")
+    conn.commit()
+
+    settings.set_enabled_kinds(conn, ["eventbrite"])
+
+    row = conn.execute("SELECT * FROM channel WHERE id = 'C3'").fetchone()
+    assert row["url"] == "https://atmo.rsvp/x" and row["state"] == "live"
+    assert conn.execute("SELECT COUNT(*) AS n FROM signup WHERE channel_id='C3'"
+                        ).fetchone()["n"] == 1
+
+
+def test_a_channel_on_a_switched_off_platform_still_shows_on_the_public_page(conn, monkeypatch):
+    from turnout import settings
+
+    conn.execute("UPDATE channel SET url = 'https://atmo.rsvp/x' WHERE id = 'C3'")
+    conn.commit()
+    settings.set_enabled_kinds(conn, ["eventbrite"])
+
+    slug = conn.execute("SELECT slug FROM event WHERE id = 'E'").fetchone()["slug"]
+    assert "https://atmo.rsvp/x" in _client(conn, monkeypatch).get(f"/l/{slug}").text
+
+
+def test_the_home_screen_still_admits_to_a_switched_off_platform_in_use(conn, monkeypatch):
+    """Understating what is live is worse than a longer list."""
+    from turnout import settings
+
+    settings.set_enabled_kinds(conn, ["eventbrite"])
+    options = {o["kind"]: o for o in service.publishing_options(conn)}
+
+    assert options["atproto"]["off"] and options["atproto"]["channels"] == 1
+    assert options["atproto"]["tag"] == "switched off"
+    assert not options["eventbrite"]["off"]
+    # ...but offers no way to make another one
+    page = _client(conn, monkeypatch).get("/").text
+    assert 'name="kinds" value="atproto"' not in page
+    assert 'name="url_atproto"' not in page
+
+
+def test_a_platform_off_but_already_on_this_event_can_still_be_re_added(conn):
+    """So a channel removed by accident is not unrecoverable."""
+    from turnout import settings
+
+    settings.set_enabled_kinds(conn, ["luma"])
+    # the fixture's event has eventbrite, meetup and atproto channels
+    assert "atproto" in service.selectable_kinds(conn, "E")
+    assert "atproto" not in service.selectable_kinds(conn)
+    assert "facebook" not in service.selectable_kinds(conn, "E")
+
+
+def test_the_event_page_offers_only_what_may_be_added(conn, monkeypatch):
+    from turnout import settings
+
+    settings.set_enabled_kinds(conn, ["luma"])
+    page = _client(conn, monkeypatch).get("/events/E?tab=channels").text
+    select = page.split('<select name="kind">')[1].split("</select>")[0]
+
+    assert 'value="luma"' in select
+    assert 'value="atproto"' in select        # already on this event
+    assert 'value="facebook"' not in select

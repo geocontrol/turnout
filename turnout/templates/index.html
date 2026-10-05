@@ -31,10 +31,16 @@
 
       <div class="grid" style="margin-top:14px">
       {% for o in options %}
-        <div style="border:1.5px solid var(--rule);padding:12px">
-          <label style="display:flex;gap:9px;align-items:flex-start;cursor:pointer">
+        <div style="border:1.5px solid var(--rule);padding:12px{{ ';opacity:.62' if o.off }}">
+          {# A platform switched off under Settings but still carrying channels
+             is shown, because the home screen understating what is live is
+             worse than a long list — but without a tick, because creating one
+             is exactly what being switched off means. #}
+          <label style="display:flex;gap:9px;align-items:flex-start{{ '' if o.off else ';cursor:pointer' }}">
+            {% if not o.off %}
             <input type="checkbox" name="kinds" value="{{ o.kind }}"
               style="width:auto;margin-top:4px">
+            {% endif %}
             <span class="mono" style="border:1.5px solid var(--ink);padding:2px 5px;font-size:.75rem">{{ o.code }}</span>
             <span style="flex:1;min-width:0;font-weight:700">{{ o.name }}</span>
             <span class="state s-{{ o.state }}">{{ o.tag }}</span>
@@ -52,11 +58,13 @@
             {% endfor %}
           </div>
 
+          {% if not o.off %}
           <label class="f" style="margin:10px 0 0">
             <span>Address, if you already made it</span>
             <input name="url_{{ o.kind }}" placeholder="https://..."></label>
+          {% endif %}
 
-          {% if o.can_add_access %}
+          {% if o.can_add_access and not o.off %}
           {# A link, not a button: it leaves this page, and everything typed
              in goes with it. Said plainly rather than left to be discovered. #}
           <p class="hint" style="margin:7px 0 0">

@@ -93,6 +93,14 @@ CREATE TABLE IF NOT EXISTS log (
 );
 CREATE INDEX IF NOT EXISTS log_event ON log(event_id, id DESC);
 
+-- Installation-wide settings, as plain strings. One row per setting rather
+-- than one column per setting, so adding one is not a migration.
+CREATE TABLE IF NOT EXISTS setting (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 -- Credentials are kept apart from event data so they can be stored
 -- differently later (env, vault, KMS) without touching the rest.
 CREATE TABLE IF NOT EXISTS credential (

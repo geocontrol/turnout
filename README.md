@@ -30,6 +30,8 @@ accounts, no API tokens, no atproto identity.
 | `/l/{slug}` | **the public page** — no auth, no cookies, no JavaScript |
 | `/l/{slug}/qr.svg` | QR for the poster |
 | `/l/{slug}.ics` | add to calendar |
+| `/settings` | which platforms this installation offers |
+| `/access` | the keys and tokens themselves |
 
 Set `TURNOUT_TOKEN` to require a token on the organiser routes, then sign in
 at `/app/enter`. The public page never checks it.
@@ -58,6 +60,28 @@ What it does not catch, said plainly: a request with no `Origin` and no
 `Sec-Fetch-Site` at all is let through. Every browser in use sends `Origin` on
 a cross-origin form post, so what is left is a script or a command line — which
 this never kept out, and for which `TURNOUT_TOKEN` is the answer.
+
+## Which platforms you see
+
+A fresh installation offers **Eventbrite, Luma, Ticket Tailor, Action Network
+and Meetup**. The rest — the typed-in link, Facebook, atproto — are built and
+available, but switched off, because a group that uses one platform should not
+have to read past seven others to find it.
+
+`/settings` turns them on and off. Two rules there:
+
+- **Turning one off hides it from the lists you pick from. It does not touch
+  events that already use it.** An existing channel keeps its address, its
+  sign-ups and its place on the public page — a listing with a poster pointing
+  at it is not something a settings screen gets to retire. Anything still in use
+  is marked, and the home screen keeps showing it as *switched off* rather than
+  dropping it, because understating what is live is worse than a longer list.
+- **A platform already on an event can still be re-added to that event**, so a
+  channel removed by accident is not unrecoverable.
+
+Note that the typed-in link is off by default and `README` calls it the main
+path for a group with no budget — if that is your audience, turn it back on
+first. One tick.
 
 ## The three steps, and what each gets you
 
@@ -196,6 +220,7 @@ turnout/
   service.py      publish, push, close, sync, promote, purge
   main.py         HTTP: organiser app + public page
   localguard.py   Host, cross-site and token checks in front of all of it
+  settings.py     installation-wide settings: which platforms are offered
   adapters/
     base.py       capability matrix, Result type, shared UTC conversion
     manual.py     typed-in links, and assisted Facebook
@@ -205,7 +230,7 @@ turnout/
     actionnetwork.py  reads RSVPs back out of the group's own list
   templates/      base, index, event, list; _fields.html is the event's own
                   fields, rendered by both the start form and the event page
-tests/            148 tests, no network
+tests/            161 tests, no network
                   test_localguard.py is the guard on its own
 ```
 

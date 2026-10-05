@@ -24,7 +24,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse,
 from fastapi.templating import Jinja2Templates
 
 from . import capacity as cap
-from . import db, service
+from . import db, service, settings
 from .adapters import (ACCESS_FIELDS, CODES, IMPLEMENTED, KINDS, NAMES,
                        NEEDS_ACCESS, NOTES, can, capability, get)
 from .adapters.base import TimeError, event_timezone, utc_iso
@@ -233,6 +233,41 @@ def index(request: Request, _=Depends(require_organiser)):
     })
 
 
+@app.get("/settings", response_class=HTMLResponse)
+def settings_page(request: Request, saved: str = "", _=Depends(require_organiser)):
+    """Decisions about this copy of Turnout, rather than any one event."""
+    conn = get_conn()
+    enabled = settings.enabled_kinds(conn)
+    in_use = settings.kinds_in_use(conn)
+    return templates.TemplateResponse(request, "settings.html", {
+        "platforms": [{
+            "kind": k, "name": NAMES[k], "code": CODES.get(k, "··"),
+            "on": k in enabled,
+            "built": k in IMPLEMENTED,
+            "in_use": in_use.get(k, 0),
+            "note": NOTES.get(k, ""),
+        } for k in KINDS],
+        "defaults": settings.DEFAULT_PLATFORMS,
+        "saved": saved,
+    })
+
+
+@app.post("/settings")
+async def save_settings(request: Request, _=Depends(require_organiser)):
+    """Which platforms this installation offers.
+
+    Turning one off hides it from the lists you pick from. It does not reach
+    into events that already use it: an existing channel keeps its address, its
+    sign-ups and its place on the public page, because a listing with a poster
+    pointing at it is not something a settings screen gets to retire.
+    """
+    conn = get_conn()
+    form = await request.form()
+    chosen = [k for k in form.getlist("platforms") if k in KINDS]
+    settings.set_enabled_kinds(conn, chosen)
+    return RedirectResponse(f"/settings?saved={len(chosen)}", status_code=303)
+
+
 @app.post("/events")
 async def create_event(request: Request, _=Depends(require_organiser),
                        title: str = Form(...), strap: str = Form(""),
@@ -272,8 +307,9 @@ async def create_event(request: Request, _=Depends(require_organiser),
     # Platforms are ticked on the same form, each with an optional address for
     # anything the organiser has already put up themselves.
     form = await request.form()
+    offered = set(service.selectable_kinds(conn))
     for kind in form.getlist("kinds"):
-        if kind not in KINDS:
+        if kind not in offered:
             continue
         service.add_channel(conn, eid, kind,
                             url=str(form.get(f"url_{kind}", "")).strip())
@@ -307,6 +343,7 @@ def event_page(eid: str, request: Request, tab: str = "event",
             (ev["id"],)).fetchall(),
         "credentials": service.credentials(conn),
         "compose": service.compose_links(conn, ev),
+        "selectable": service.selectable_kinds(conn, ev["id"]),
         "needs_access": {c["id"]: service.needs_access(conn, c)
                          for c in service.get_channels(conn, ev["id"])},
     })
@@ -344,8 +381,8 @@ def add_channel(eid: str, kind: str = Form(...), label: str = Form(""),
                 policy: str = Form("waitlist"), _=Depends(require_organiser)):
     conn = get_conn()
     ev = _event_or_404(conn, eid)
-    if kind not in KINDS:
-        raise HTTPException(400, "no such platform")
+    if kind not in service.selectable_kinds(conn, ev["id"]):
+        raise HTTPException(400, "that platform is not switched on — see Settings")
     service.add_channel(
         conn, ev["id"], kind, label=label, url=url,
         allocation=_opt_int(allocation, "the channel's share", minimum=0),

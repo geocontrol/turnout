@@ -208,3 +208,49 @@ def test_the_host_check_still_applies_to_the_public_page():
     r = client(token="s3cret").get("/l/some-event",
                                    headers={"host": "evil.example.com:8100"})
     assert r.status_code == 400
+
+
+def test_the_operator_is_told_what_went_wrong_and_a_stranger_is_not():
+    """Most people who ever see this have just used the wrong port.
+
+    A terse "bad host" is right for a page that should not be asking, and no
+    use at all to somebody who cannot tell a misconfiguration from a bug.
+    """
+    app = FastAPI()
+
+    @app.get("/ping")
+    def ping():
+        return {"ok": True}
+
+    app.add_middleware(LocalGuard, port=PORT)
+    # TestClient calls itself "testclient" unless told otherwise, and the whole
+    # point of this branch is who the request came from.
+    mine = TestClient(app, base_url=ORIGIN,
+                      client=("127.0.0.1", 50000)).get(
+        "/ping", headers={"host": "127.0.0.1:9999"})
+    assert mine.status_code == 400
+    assert "TURNOUT_PORT" in mine.text and "127.0.0.1:8100" in mine.text
+
+    # A request that did not come from this machine is told nothing.
+    stranger = TestClient(app, base_url=ORIGIN,
+                          client=("203.0.113.9", 50000)).get(
+        "/ping", headers={"host": "evil.example.com:8100"})
+    assert stranger.status_code == 400
+    assert stranger.text == "bad host"
+
+
+def test_a_name_from_turnout_hosts_is_never_echoed_back():
+    """The only entry in that list that isn't guessable, so it stays out."""
+    app = FastAPI()
+
+    @app.get("/ping")
+    def ping():
+        return {"ok": True}
+
+    app.add_middleware(LocalGuard, port=PORT,
+                       hosts=allowed_hosts(PORT) | {"turnout.union.org"})
+    body = TestClient(app, base_url=ORIGIN, client=("127.0.0.1", 50000)).get(
+        "/ping", headers={"host": "127.0.0.1:9999"}).text
+
+    assert "turnout.union.org" not in body
+    assert "1 name(s) from TURNOUT_HOSTS" in body     # said to exist, not named
