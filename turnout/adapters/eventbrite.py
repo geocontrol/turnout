@@ -153,6 +153,21 @@ class EventbriteAdapter:
             body["capacity"] = int(event["capacity"])
         return {"event": body}
 
+    def _ticket_payload(self, event: dict, quantity: int | None) -> dict:
+        """The free ticket class, without which a draft cannot be published.
+
+        Its own method so that `tools/probe_eventbrite.py` can send exactly what
+        `publish` sends — a probe that builds its own copy of the payload
+        verifies the copy, which is the one thing nobody needed checked.
+        """
+        return {"ticket_class": {
+            "name": "Free entry",
+            "free": True,
+            "quantity_total": quantity or event.get("capacity") or 1000,
+            "minimum_quantity": 1,
+            "maximum_quantity": 4,
+        }}
+
     # ------------------------------------------------------------ actions
 
     def publish(self, event: dict, channel: dict, quantity: int | None) -> Result:
@@ -185,14 +200,7 @@ class EventbriteAdapter:
             if not tid:
                 ticket = self._call(
                     "POST", f"/events/{eid}/ticket_classes/",
-                    json={"ticket_class": {
-                        "name": "Free entry",
-                        "free": True,
-                        "quantity_total": quantity or event.get("capacity") or 1000,
-                        "minimum_quantity": 1,
-                        "maximum_quantity": 4,
-                    }},
-                )
+                    json=self._ticket_payload(event, quantity))
                 tid = ticket["id"]
             elif quantity is not None:
                 # Resuming a publish that already made the ticket class. The

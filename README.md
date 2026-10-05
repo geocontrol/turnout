@@ -264,12 +264,27 @@ tests/            161 tests, no network
   | `profile.name` / `profile.email` | both present |
   | Event statuses | `completed`, `live` — both known to `remote_state()` |
 
-  **Still unverified, and worth being exact about: nothing on that account was
-  created by Turnout, so the whole write path is untested.** Create, ticket
-  class, publish, and the close that moves `sales_end` have never run. Nor has
-  a cancelled or refunded attendee been seen, so the `Not Attending` and
-  `Deleted` string arms of `_status()` are still read from documentation — the
-  flags make that a second line of defence rather than the only one.
+  **Still unverified: the write path.** Nothing on that account was created by
+  Turnout, so create, ticket class, publish and the close that moves `sales_end`
+  have not run against a real organisation. `--write-probe` does that, by making
+  a throwaway draft and deleting it again:
+
+  ```bash
+  python tools/probe_eventbrite.py --write-probe              # draft only
+  python tools/probe_eventbrite.py --write-probe --publish    # and publish it
+  ```
+
+  It asks before it starts, and again before publishing, because a draft is not
+  publicly visible and a published event is. It only ever deletes the event it
+  created in that run. It also settles the capacity question below, and confirms
+  that a deleted event reads as `gone` — which is what `recheck_listings()`
+  relies on to stop the public page advertising a listing that is no longer
+  there, and which is currently inferred from a 404 rather than observed.
+
+  Also unverified: no cancelled or refunded attendee has been seen, so the
+  `Not Attending` and `Deleted` string arms of `_status()` are still read from
+  documentation. The flags make that a second line of defence rather than the
+  only one.
 
   Also seen: `capacity_is_custom` is `false` on that event. That is the default
   for an event made in Eventbrite's own interface and **is not evidence that

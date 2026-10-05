@@ -203,3 +203,154 @@ def test_it_prefers_a_finished_event_because_that_is_where_registrations_are():
                                {"id": "3", "status": "live"}])
     assert chosen["id"] == "2"
     assert probe.pick_event([]) is None
+
+
+# ------------------------------------------------------------- the write probe
+
+class _Account:
+    """A fake Eventbrite that records what was done to it.
+
+    Enough of one to prove the probe cleans up after itself, uses the adapter's
+    own payloads, and never reaches for anything it did not create.
+    """
+
+    def __init__(self, *, capacity_back=None, fail=None, publishes=True):
+        self.calls: list[tuple[str, str]] = []
+        self.events: dict[str, dict] = {"pre-existing": {"id": "pre-existing"}}
+        self.capacity_back = capacity_back
+        self.fail = fail or {}
+        self.publishes = publishes
+        self.next_id = 100
+
+    def __call__(self, request):
+        # The adapter's base_url carries a /v3 prefix; drop it so the markers
+        # the tests pass in read like the paths the adapter writes.
+        method = request.method
+        path = request.url.path.removeprefix("/v3")
+        self.calls.append((method, path))
+        for marker, status in self.fail.items():
+            if marker in f"{method} {path}":
+                return httpx.Response(status, json={"error": "refused"})
+
+        if method == "POST" and path.endswith("/events/"):
+            eid = str(self.next_id); self.next_id += 1
+            body = json.loads(request.content)["event"]
+            cap = self.capacity_back if self.capacity_back is not None \
+                else body.get("capacity")
+            self.events[eid] = {"id": eid, "status": "draft", "url": f"u/{eid}",
+                                "capacity": cap, "capacity_is_custom": True,
+                                "start": body["start"]}
+            return httpx.Response(200, json=self.events[eid])
+        if method == "POST" and path.endswith("/ticket_classes/"):
+            tc = json.loads(request.content)["ticket_class"]
+            return httpx.Response(200, json={"id": "tc9", **tc})
+        if method == "POST" and "/ticket_classes/" in path:
+            return httpx.Response(200, json={"id": "tc9",
+                                             "sales_end": "2026-01-01T00:00:00Z"})
+        if method == "GET" and "/ticket_classes/" in path:
+            return httpx.Response(200, json={"id": "tc9",
+                                             "sales_end": "2026-01-01T00:00:00Z"})
+        if method == "POST" and path.endswith("/publish/"):
+            return httpx.Response(200, json={"published": self.publishes})
+        if method == "POST" and path.endswith("/unpublish/"):
+            return httpx.Response(200, json={"unpublished": True})
+        if method == "DELETE":
+            eid = path.strip("/").split("/")[-1]
+            self.events.pop(eid, None)
+            return httpx.Response(200, json={"deleted": True})
+        if method == "GET":
+            eid = path.strip("/").split("/")[-1]
+            if eid in self.events:
+                return httpx.Response(200, json=self.events[eid])
+            return httpx.Response(404, json={"error": "not found"})
+        return httpx.Response(404, json={"error": "unhandled"})
+
+    def deleted(self):
+        return [p for m, p in self.calls if m == "DELETE"]
+
+
+import json  # noqa: E402  (used by _Account above)
+
+
+def test_the_write_probe_cleans_up_what_it_created(capsys):
+    acct = _Account()
+    r = probe.Report()
+    probe.write_probe(_adapter(acct), "org1", False, r)
+
+    assert len(acct.deleted()) == 1, "exactly one delete, for its own event"
+    assert acct.deleted() == ["/events/100/"]
+    assert "pre-existing" in acct.events, "nothing of the organiser's was touched"
+    assert not r.todo, r.todo
+
+
+def test_it_deletes_the_draft_even_when_a_later_step_fails():
+    """A probe that leaves rubbish in a real account is worse than none."""
+    acct = _Account(fail={"POST /events/100/ticket_classes/": 400})
+    r = probe.Report()
+    probe.write_probe(_adapter(acct), "org1", False, r)
+
+    assert acct.deleted(), "the draft must still be removed"
+    assert any("ticket class was refused" in t for t in r.todo)
+
+
+def test_it_reports_a_capacity_eventbrite_did_not_keep():
+    """The open question from the read-only probe, answered by writing one."""
+    acct = _Account(capacity_back=0)
+    r = probe.Report()
+    probe.write_probe(_adapter(acct), "org1", False, r)
+
+    assert any("came back as 0" in t for t in r.todo)
+    assert any("capacity_is_custom: true" in t for t in r.todo)
+
+
+def test_it_confirms_a_deleted_event_reads_as_gone():
+    """What recheck_listings() depends on to stop advertising a dead listing."""
+    acct = _Account()
+    r = probe.Report()
+    probe.write_probe(_adapter(acct), "org1", False, r)
+    assert any("reads a deleted event as `gone`" in t for _m, t in r.lines)
+
+
+def test_publishing_is_only_attempted_when_asked():
+    acct = _Account()
+    r = probe.Report()
+    probe.write_probe(_adapter(acct), "org1", False, r)
+    assert not any(p.endswith("/publish/") for _m, p in acct.calls)
+    assert any("publishing was not attempted" in t for _m, t in r.lines)
+
+    acct2 = _Account()
+    probe.write_probe(_adapter(acct2), "org1", True, probe.Report())
+    assert any(p.endswith("/publish/") for _m, p in acct2.calls)
+    assert any(p.endswith("/unpublish/") for _m, p in acct2.calls), \
+        "it must not leave the throwaway event published"
+
+
+def test_a_200_saying_published_false_is_treated_as_a_failure():
+    """publish() already assumes this; the probe confirms Eventbrite says it."""
+    acct = _Account(publishes=False)
+    r = probe.Report()
+    probe.write_probe(_adapter(acct), "org1", True, r)
+    assert any("published: false" in t for t in r.todo)
+
+
+def test_a_refused_create_stops_without_deleting_anything():
+    acct = _Account(fail={"POST /organizations/org1/events/": 422})
+    r = probe.Report()
+    probe.write_probe(_adapter(acct), "org1", False, r)
+
+    assert not acct.deleted(), "nothing was created, so nothing to delete"
+    assert any("create was refused" in t for t in r.todo)
+
+
+def test_the_throwaway_event_says_what_it_is():
+    """If cleanup ever fails, the title has to explain itself in a real account."""
+    ev = probe._probe_event()
+    assert "safe to delete" in ev["title"].lower()
+    assert "not a real event" in ev["body"].lower()
+
+
+def test_a_confirmation_is_refused_when_there_is_no_terminal(capsys, monkeypatch):
+    """No typed confirmation possible means no writing, not writing anyway."""
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert probe.confirm("WRITE", "doing something") is False
+    assert "not a terminal" in capsys.readouterr().err

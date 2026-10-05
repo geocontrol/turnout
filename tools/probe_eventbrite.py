@@ -7,8 +7,15 @@ about whether the field names are right — and the README has carried "verify
 the attendee status strings and the ticket-class field names on first real
 use" since the adapter was written. This is that verification, done by asking.
 
-It is **read-only**. Every call is a GET. Nothing is created, published,
-edited or deleted, so it is safe to point at an account with real events in it.
+**By default it is read-only.** Every call is a GET; nothing is created,
+published, edited or deleted, so it is safe to point at an account with real
+events in it.
+
+`--write-probe` verifies the other half — create, ticket class, close, reopen —
+by making a throwaway draft and deleting it again. It asks before it starts,
+and a draft is not publicly visible. `--publish` additionally publishes that
+throwaway event and unpublishes it, which is the one step anybody could see, so
+it asks a second time. Neither ever touches an event it did not create.
 
 It deliberately **never prints a name or an email address.** Attendee records
 are the personal data this whole application is careful with, and a probe
@@ -267,6 +274,217 @@ def probe_attendees(eb: EventbriteAdapter, event_id: str, r: Report) -> None:
         r.ok("every status string seen is one _status() handles")
 
 
+# --------------------------------------------------------------- write probe
+#
+# Everything below this line creates things in the organiser's real Eventbrite
+# account. It is opt-in, it asks before it starts, and it cleans up after
+# itself. Read the two rules it is built on:
+#
+#   1. **Nothing it did not make gets touched.** Every id it deletes is one it
+#      created in this run and recorded in `made`.
+#   2. **A draft is not public; publishing is.** So the draft stage runs on its
+#      own, and publishing needs a second flag and a second confirmation. The
+#      write path is most of what is unverified and almost all of it can be
+#      checked without anybody being able to see the event.
+
+PROBE_TITLE = "Turnout write probe — safe to delete"
+
+
+def _probe_event(capacity: int = 42) -> dict:
+    """A throwaway event, shaped like one of Turnout's own rows."""
+    from datetime import datetime, timedelta
+
+    start = (datetime.now() + timedelta(days=400)).replace(microsecond=0)
+    return {
+        "title": f"{PROBE_TITLE} ({start:%Y-%m-%d %H:%M})",
+        "strap": "Created by tools/probe_eventbrite.py to verify the API.",
+        "body": "This is not a real event. It should have been deleted "
+                "automatically.\n\nIf you are reading it, delete it.",
+        "accessibility": "",
+        "starts_at": start.strftime("%Y-%m-%dT%H:%M"),
+        "ends_at": (start + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M"),
+        "timezone": "Europe/London",
+        "venue": "Nowhere",
+        "address": "",
+        "capacity": capacity,
+    }
+
+
+def confirm(word: str, what: str) -> bool:
+    """Make the operator type the word. No default, no y/n."""
+    if not sys.stdin.isatty():
+        print(f"Refusing: {what} needs a typed confirmation and this is not a "
+              "terminal.", file=sys.stderr)
+        return False
+    print(f"\n{what}")
+    try:
+        return input(f"Type {word} to continue, anything else to stop: ").strip() == word
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def write_probe(eb: EventbriteAdapter, org: str, do_publish: bool,
+                r: Report) -> None:
+    """Create a draft, ticket it, close its sales, optionally publish, remove it."""
+    event = _probe_event()
+    made: dict[str, str] = {}
+
+    print(f"\nCreating a draft titled {event['title']!r} on organisation {org}.")
+    try:
+        created = eb._call("POST", f"/organizations/{org}/events/",
+                           json=eb._event_payload(event))
+    except HttpError as exc:
+        r.bad(f"create was refused: {exc}",
+              "_event_payload() is sending something Eventbrite will not take. "
+              "The body of that error names the field.")
+        return
+
+    eid = str(created.get("id") or "")
+    if not eid:
+        r.bad("create returned no `id`", "publish() reads created['id']")
+        return
+    made["event"] = eid
+    print(f"  Draft event id {eid} — delete it by hand if anything below hangs.")
+    r.ok(f"create accepted the payload, status {created.get('status')!r}")
+
+    try:
+        # --- what Eventbrite did with the capacity we sent. The open question.
+        back = eb._call("GET", f"/events/{eid}/")
+        sent, got = event["capacity"], back.get("capacity")
+        custom = back.get("capacity_is_custom")
+        if got == sent:
+            r.ok(f"capacity {sent} was stored as sent "
+                 f"(capacity_is_custom={custom!r})")
+            if custom is False:
+                r.huh("stored, but capacity_is_custom is false — Eventbrite may "
+                      "recompute it from the ticket classes later. The ticket "
+                      "class quantity is what actually stops registrations, and "
+                      "publish() sets that too.")
+        else:
+            r.bad(f"capacity was sent as {sent} and came back as {got!r} "
+                  f"(capacity_is_custom={custom!r})",
+                  "Eventbrite is deriving the event capacity rather than taking "
+                  "it. Either send capacity_is_custom: true in "
+                  "_event_payload(), or stop sending capacity and rely on the "
+                  "ticket class quantity, which is the thing that actually "
+                  "stops registrations.")
+
+        # --- does the time survive the round trip
+        start = (back.get("start") or {}).get("utc")
+        expect = eb._event_payload(event)["event"]["start"]["utc"]
+        if start == expect:
+            r.ok(f"start time round-tripped exactly: {expect}")
+        else:
+            r.bad(f"sent start.utc {expect} and got back {start!r}",
+                  "utc_iso() and Eventbrite disagree about the instant")
+
+        # --- the ticket class, with the payload publish() sends
+        try:
+            ticket = eb._call("POST", f"/events/{eid}/ticket_classes/",
+                              json=eb._ticket_payload(event, event["capacity"]))
+        except HttpError as exc:
+            r.bad(f"the ticket class was refused: {exc}",
+                  "_ticket_payload() is sending something Eventbrite will not "
+                  "take, and without a ticket class nothing can be published")
+            return
+        tid = str(ticket.get("id") or "")
+        made["ticket"] = tid
+        if not tid:
+            r.bad("the ticket class came back with no `id`",
+                  "publish() reads ticket['id']")
+            return
+        r.ok(f"ticket class created, id {tid}, "
+             f"quantity_total={ticket.get('quantity_total')!r}, "
+             f"free={ticket.get('free')!r}")
+        if ticket.get("quantity_total") != event["capacity"]:
+            r.bad(f"sent quantity_total {event['capacity']}, got "
+                  f"{ticket.get('quantity_total')!r}",
+                  "the cap Turnout pushes is not the cap Eventbrite holds")
+
+        # --- the close path: set_open() moves sales_end to now
+        channel = {"external_id": eid, "url": "",
+                   "config": f'{{"ticket_class_id": "{tid}"}}',
+                   "policy": "close"}
+        closed = eb.set_open(event, channel, False, "close")
+        if closed.ok:
+            after = eb._call("GET", f"/events/{eid}/ticket_classes/{tid}/")
+            r.ok(f"set_open(close) accepted; sales_end is now "
+                 f"{after.get('sales_end')!r}")
+        else:
+            r.bad(f"set_open(close) failed: {closed.message}",
+                  "closing sign-ups is the action a full room depends on")
+
+        reopened = eb.set_open(event, channel, True, "close")
+        r.ok("set_open(reopen) accepted" if reopened.ok
+             else f"set_open(reopen) failed: {reopened.message}")
+        if not reopened.ok:
+            r.todo.append("set_open(reopen) failed — reopening a closed event "
+                          "is how a group corrects a mistake")
+
+        # --- publishing, which is the only outward-facing step
+        if do_publish:
+            answer = eb._call("POST", f"/events/{eid}/publish/")
+            if answer.get("published") is False:
+                r.bad("publish answered 200 with published: false",
+                      "publish() already treats this as a failure — good, and "
+                      "now confirmed to be a real answer Eventbrite gives")
+            else:
+                r.ok(f"publish accepted: {answer!r}")
+                state = eb.remote_state({"external_id": eid})
+                if (state or {}).get("state") == "live":
+                    r.ok("remote_state() reads the published event as `live`")
+                else:
+                    r.bad(f"a published event reads as {state!r}, not `live`",
+                          "remote_state() would have recheck_listings() clear "
+                          "the address of a listing that is actually up")
+                eb._call("POST", f"/events/{eid}/unpublish/")
+                r.ok("unpublish accepted, so the event is not public any more")
+        else:
+            r.huh("publishing was not attempted — rerun with --publish to "
+                  "verify it. It is the one step that makes an event visible.")
+
+    finally:
+        _clean_up(eb, made, r)
+
+
+def _clean_up(eb: EventbriteAdapter, made: dict[str, str], r: Report) -> None:
+    """Remove what this run created, and say plainly if it could not.
+
+    Only ids recorded in `made` during this run, so nothing of the
+    organiser's can be reached from here however badly the rest went.
+    """
+    eid = made.get("event")
+    if not eid:
+        return
+    print()
+    try:
+        eb._call("DELETE", f"/events/{eid}/")
+        r.ok(f"deleted the probe event {eid}")
+    except HttpError as exc:
+        print(f"Could not delete the probe event: {exc}", file=sys.stderr)
+        print(f"DELETE IT BY HAND: event {eid} on your Eventbrite account.",
+              file=sys.stderr)
+        r.bad(f"could not delete the probe event {eid}: {exc}",
+              f"delete event {eid} in Eventbrite yourself")
+        return
+
+    # And confirm the deleted-listing detection that the public page depends on.
+    try:
+        state = eb.remote_state({"external_id": eid})
+    except HttpError as exc:
+        r.bad(f"remote_state() raised on a deleted event: {exc}",
+              "recheck_listings() swallows the exception, so a deleted listing "
+              "would keep its address on the public page forever")
+        return
+    if (state or {}).get("state") == "gone":
+        r.ok("remote_state() reads a deleted event as `gone`, so "
+             "recheck_listings() would clear its address — verified, not inferred")
+    else:
+        r.bad(f"a deleted event reads as {state!r}, not `gone`",
+              "recheck_listings() would keep pointing the public page at a "
+              "listing that no longer exists")
+
+
 def pick_event(events: list[dict]) -> dict | None:
     """The most informative event: the one with the most registrations."""
     live = [e for e in events if (e.get("status") or "") not in ("deleted",)]
@@ -281,8 +499,17 @@ def pick_event(events: list[dict]) -> dict | None:
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Ask a live Eventbrite account what its API returns. "
-                    "Read-only; prints no names or email addresses.")
+                    "Read-only unless --write-probe is given. Never prints a "
+                    "name or an email address.")
     ap.add_argument("--event", help="an event id to probe, instead of guessing")
+    ap.add_argument("--write-probe", action="store_true",
+                    help="ALSO verify the write path: create a throwaway draft, "
+                         "ticket it, close and reopen its sales, then delete it. "
+                         "Asks first. A draft is not publicly visible.")
+    ap.add_argument("--publish", action="store_true",
+                    help="with --write-probe, also publish the throwaway event "
+                         "and unpublish it again. This is the only step that "
+                         "makes anything visible, so it asks separately.")
     ap.add_argument("--token", default=os.environ.get("TURNOUT_EB_TOKEN", ""),
                     help="defaults to $TURNOUT_EB_TOKEN; prefer the variable "
                          "so it stays out of your shell history")
@@ -295,9 +522,16 @@ def main() -> int:
               file=sys.stderr)
         return 2
 
+    if args.publish and not args.write_probe:
+        print("--publish only means something with --write-probe.", file=sys.stderr)
+        return 2
+
     eb = EventbriteAdapter({"secret": args.token})
     r = Report()
-    print("Probing Eventbrite. Read-only: every call is a GET.")
+    if args.write_probe:
+        print("Probing Eventbrite, including the write path.")
+    else:
+        print("Probing Eventbrite. Read-only: every call is a GET.")
     print("No attendee name or email address is printed by this script.")
 
     try:
@@ -325,6 +559,28 @@ def main() -> int:
         r.show("The ticket class object")
         probe_attendees(eb, event_id, r)
         r.show("The attendee object")
+
+        if args.write_probe:
+            what = ("This creates a real draft event on organisation "
+                    f"{org}, adds a free ticket type, closes and reopens its "
+                    "sales, then deletes it.\n"
+                    "A draft is not publicly visible. Nothing that already "
+                    "exists on the account is touched.")
+            if args.publish:
+                what += ("\n\nWith --publish it will ALSO publish that event, "
+                         "which makes it briefly visible to anyone, then "
+                         "unpublish and delete it.")
+            if not confirm("WRITE", what):
+                print("Stopped. Nothing was created.")
+                return 1
+            if args.publish and not confirm(
+                    "PUBLISH",
+                    "Last check: publishing puts a real event page up on your "
+                    "Eventbrite account for a few seconds."):
+                print("Stopped. Nothing was created.")
+                return 1
+            write_probe(eb, org, args.publish, r)
+            r.show("The write path")
 
     except HttpError as exc:
         # The adapter redacts the token out of its own messages already.
