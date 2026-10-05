@@ -253,7 +253,18 @@ tests/            161 tests, no network
   where to change it, rather than reporting success.
 - The Eventbrite adapter is tested against a recorded transport but **has not
   been run against a live Eventbrite organisation**. Verify the attendee
-  status strings and the ticket-class field names on first real use. It no
+  status strings and the ticket-class field names on first real use —
+  `tools/probe_eventbrite.py` does exactly that and names what to change:
+
+  ```bash
+  export TURNOUT_EB_TOKEN=...          # Developer links → API keys
+  python tools/probe_eventbrite.py
+  ```
+
+  Every call it makes is a GET, so it is safe to point at an account with real
+  events in it, and it never prints a name or an email address — only which
+  keys are present and the status strings themselves. It exits non-zero when
+  something contradicts what the adapter assumes. It no
   longer claims a waiting list: the matrix said `partial` and the adapter set
   nothing up, which put "waiting list" on the public page for a room that had
   none.
