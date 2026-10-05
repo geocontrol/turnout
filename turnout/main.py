@@ -68,6 +68,50 @@ def _event_or_404(conn, key: str) -> dict:
     return ev
 
 
+def _opt_int(raw: str | None, what: str, minimum: int | None = None,
+             maximum: int | None = None) -> int | None:
+    """A number from a form field that is allowed to be left blank.
+
+    Blank is a real answer — an event with no cap, a channel with no share of
+    its own — so it comes back as None rather than an error. Anything else that
+    isn't a number is a typo worth saying out loud, because bare `int()` on it
+    is a 500 and a composed form the organiser has to type again.
+    """
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        n = int(s)
+    except ValueError:
+        raise HTTPException(400, f"{what} has to be a whole number, not {s!r}")
+    if minimum is not None and n < minimum:
+        raise HTTPException(400, f"{what} can't be less than {minimum}")
+    if maximum is not None and n > maximum:
+        raise HTTPException(400, f"{what} can't be more than {maximum}")
+    return n
+
+
+def _one_of(raw: str, what: str, allowed: tuple[str, ...]) -> str:
+    """Check a value the database has a CHECK constraint on.
+
+    Letting it through to SQLite turns a mistyped form into an IntegrityError
+    and a 500. The constraint is still the backstop; this is so the organiser
+    gets told which values exist.
+    """
+    v = (raw or "").strip()
+    if v not in allowed:
+        raise HTTPException(400, f"{what} has to be one of {', '.join(allowed)}")
+    return v
+
+
+# The deliberate no-show margin. Negative would quietly shrink the room below
+# the capacity the organiser typed, which is the one thing `oversell_pct` is
+# documented never to do; past 100% is a typo rather than a plan.
+OVERSELL_MAX = 100
+
+POLICIES = ("waitlist", "close", "open")
+
+
 # ---------------------------------------------------------------- organiser
 
 @app.get("/", response_class=HTMLResponse)
@@ -91,7 +135,7 @@ async def create_event(request: Request, _=Depends(require_organiser),
                        ends_at: str = Form(""), venue: str = Form(""),
                        address: str = Form(""), accessibility: str = Form(""),
                        contact: str = Form(""), capacity: str = Form(""),
-                       oversell_pct: int = Form(0),
+                       oversell_pct: str = Form("0"),
                        capacity_mode: str = Form("pool")):
     """Everything the home page asked for, in one go.
 
@@ -102,6 +146,10 @@ async def create_event(request: Request, _=Depends(require_organiser),
     filled in later on the event page, which is the same form.
     """
     conn = get_conn()
+    cap_n = _opt_int(capacity, "the capacity", minimum=0)
+    oversell = _opt_int(oversell_pct, "the no-show margin",
+                        minimum=0, maximum=OVERSELL_MAX) or 0
+    mode = _one_of(capacity_mode, "the capacity mode", ("pool", "allocated"))
     eid = db.new_id()
     slug = service.slugify(title, eid[:4])
     conn.execute(
@@ -110,9 +158,8 @@ async def create_event(request: Request, _=Depends(require_organiser),
            capacity_mode, created_at, updated_at)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (eid, slug, title.strip(), strap, body, starts_at, ends_at or None,
-         venue, address, accessibility, contact,
-         int(capacity) if capacity.strip() else None, oversell_pct,
-         capacity_mode, db.now(), db.now()))
+         venue, address, accessibility, contact, cap_n, oversell,
+         mode, db.now(), db.now()))
     db.log(conn, eid, "··", "event created in Turnout")
 
     # Platforms are ticked on the same form, each with an optional address for
@@ -163,17 +210,20 @@ def edit_event(eid: str, request: Request, _=Depends(require_organiser),
                starts_at: str = Form(...), ends_at: str = Form(""),
                venue: str = Form(""), address: str = Form(""),
                accessibility: str = Form(""), contact: str = Form(""),
-               capacity: str = Form(""), oversell_pct: int = Form(0),
+               capacity: str = Form(""), oversell_pct: str = Form("0"),
                capacity_mode: str = Form("pool")):
     conn = get_conn()
     ev = _event_or_404(conn, eid)
+    cap_n = _opt_int(capacity, "the capacity", minimum=0)
+    oversell = _opt_int(oversell_pct, "the no-show margin",
+                        minimum=0, maximum=OVERSELL_MAX) or 0
+    mode = _one_of(capacity_mode, "the capacity mode", ("pool", "allocated"))
     conn.execute(
         """UPDATE event SET title=?, strap=?, body=?, starts_at=?, ends_at=?,
            venue=?, address=?, accessibility=?, contact=?, capacity=?,
            oversell_pct=?, capacity_mode=?, updated_at=? WHERE id=?""",
         (title.strip(), strap, body, starts_at, ends_at or None, venue, address,
-         accessibility, contact, int(capacity) if capacity.strip() else None,
-         oversell_pct, capacity_mode, db.now(), ev["id"]))
+         accessibility, contact, cap_n, oversell, mode, db.now(), ev["id"]))
     conn.commit()
     return RedirectResponse(f"/events/{ev['id']}", status_code=303)
 
@@ -184,29 +234,64 @@ def add_channel(eid: str, kind: str = Form(...), label: str = Form(""),
                 policy: str = Form("waitlist"), _=Depends(require_organiser)):
     conn = get_conn()
     ev = _event_or_404(conn, eid)
-    service.add_channel(conn, ev["id"], kind, label=label, url=url,
-                        allocation=int(allocation) if allocation.strip() else None,
-                        policy=policy)
+    if kind not in KINDS:
+        raise HTTPException(400, "no such platform")
+    service.add_channel(
+        conn, ev["id"], kind, label=label, url=url,
+        allocation=_opt_int(allocation, "the channel's share", minimum=0),
+        policy=_one_of(policy, "the when-full policy", POLICIES))
     conn.commit()
     return RedirectResponse(f"/events/{ev['id']}?tab=channels", status_code=303)
 
 
 @app.post("/channels/{cid}")
-def edit_channel(cid: str, url: str = Form(""), allocation: str = Form(""),
-                 policy: str = Form("waitlist"), show_on_list: str = Form(""),
-                 credential_id: str = Form(""), _=Depends(require_organiser)):
+async def edit_channel(cid: str, request: Request, _=Depends(require_organiser)):
+    """Save a channel, touching only the fields the form actually carried.
+
+    This form renders a different set of controls for every row: a share only
+    in allocated mode, a when-full policy only where the platform can close it,
+    a choice of access only where there are two to choose between. Reading a
+    control that was never on the page as "blank" is how a channel's share
+    became NULL because the organiser switched the event to pool mode and
+    pressed Save on something else — and how a channel deliberately left open
+    was quietly put back on the waiting list.
+
+    So: absent means unchanged, and only present keys are written.
+    """
     conn = get_conn()
     row = conn.execute("SELECT * FROM channel WHERE id = ?", (cid,)).fetchone()
     if row is None:
         raise HTTPException(404, "no such channel")
-    state = row["state"]
-    if url.strip() and state == "idle" and row["kind"] in ("manual", "facebook"):
-        state = "live"
-    conn.execute(
-        """UPDATE channel SET url=?, allocation=?, policy=?, show_on_list=?,
-           credential_id=?, state=?, updated_at=? WHERE id=?""",
-        (url.strip(), int(allocation) if allocation.strip() else None, policy,
-         1 if show_on_list else 0, credential_id or None, state, db.now(), cid))
+    form = await request.form()
+
+    fields: list[str] = []
+    params: list = []
+
+    def put(column: str, value) -> None:
+        fields.append(f"{column} = ?")
+        params.append(value)
+
+    if "url" in form:
+        put("url", str(form["url"]).strip())
+    if "allocation" in form:
+        put("allocation", _opt_int(str(form["allocation"]),
+                                   "the channel's share", minimum=0))
+    if "policy" in form:
+        put("policy", _one_of(str(form["policy"]), "the when-full policy", POLICIES))
+    if "credential_id" in form:
+        put("credential_id", str(form["credential_id"]).strip() or None)
+    # An unticked checkbox sends nothing at all, which is indistinguishable from
+    # a form that never drew one. The marker beside it says it was on the page.
+    if "show_on_list_sent" in form:
+        put("show_on_list", 1 if form.get("show_on_list") else 0)
+
+    url = str(form.get("url", row["url"])).strip()
+    if url and row["state"] == "idle" and row["kind"] in ("manual", "facebook"):
+        put("state", "live")
+
+    put("updated_at", db.now())
+    params.append(cid)
+    conn.execute(f"UPDATE channel SET {', '.join(fields)} WHERE id = ?", params)
     conn.commit()
     return RedirectResponse(f"/events/{row['event_id']}?tab=channels", status_code=303)
 

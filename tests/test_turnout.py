@@ -1078,3 +1078,142 @@ def test_an_event_with_no_end_still_gets_a_date_ticket_tailor_accepts():
         {"title": "T", "starts_at": "2026-09-17T19:00", "ends_at": None})
     assert payload == {"start_date": "2026-09-17", "end_date": "2026-09-17",
                        "start_time": "19:00:00"}
+
+
+# ------------------------------------------- saving a channel, and the fields
+#                                             that form didn't happen to draw
+
+def _channel(conn, cid, kind, **cols):
+    """A channel with whatever columns the test cares about."""
+    cols = {"allocation": None, "policy": "waitlist", "url": "",
+            "state": "live", "show_on_list": 1, **cols}
+    conn.execute(
+        f"""INSERT INTO channel (id, event_id, kind, label, created_at, updated_at,
+            {', '.join(cols)}) VALUES (?,'E',?,?,?,?,{','.join('?' * len(cols))})""",
+        (cid, kind, kind, db.now(), db.now(), *cols.values()))
+    conn.commit()
+
+
+def test_saving_a_channel_in_pool_mode_keeps_its_share(conn, monkeypatch):
+    """The share box is only drawn in allocated mode.
+
+    Switching to pool to compare the two and pressing Save used to wipe every
+    allocation, so switching back found them all gone.
+    """
+    _channel(conn, "CA", "luma", allocation=25)
+    conn.execute("UPDATE event SET capacity_mode = 'pool' WHERE id = 'E'")
+    conn.commit()
+
+    _client(conn, monkeypatch).post(
+        "/channels/CA",
+        data={"url": "", "policy": "waitlist", "show_on_list_sent": "1",
+              "show_on_list": "1"}, follow_redirects=False)
+
+    assert conn.execute(
+        "SELECT allocation FROM channel WHERE id = 'CA'").fetchone()["allocation"] == 25
+
+
+def test_saving_a_channel_that_cannot_close_keeps_leave_open(conn, monkeypatch):
+    """The when-full box is only drawn where the platform can honour it.
+
+    atmo.rsvp can't close, so the control is absent — and a channel the
+    organiser deliberately left open used to be put back on the waiting list
+    by any other edit to the same row.
+    """
+    _channel(conn, "CB", "atproto", policy="open")
+
+    _client(conn, monkeypatch).post(
+        "/channels/CB", data={"url": "https://atmo.rsvp/x", "show_on_list_sent": "1",
+                              "show_on_list": "1"}, follow_redirects=False)
+
+    assert conn.execute(
+        "SELECT policy FROM channel WHERE id = 'CB'").fetchone()["policy"] == "open"
+
+
+def test_unticking_show_on_the_public_link_still_takes_it_off(conn, monkeypatch):
+    """Absent means unchanged — except for the checkbox, which says so itself."""
+    _channel(conn, "CC", "manual", show_on_list=1, allocation=12)
+    client = _client(conn, monkeypatch)
+
+    client.post("/channels/CC", data={"show_on_list_sent": "1"}, follow_redirects=False)
+    row = conn.execute("SELECT * FROM channel WHERE id = 'CC'").fetchone()
+    assert row["show_on_list"] == 0
+    assert row["allocation"] == 12          # and nothing else went with it
+
+    client.post("/channels/CC", data={"show_on_list_sent": "1", "show_on_list": "1"},
+                follow_redirects=False)
+    assert conn.execute(
+        "SELECT show_on_list FROM channel WHERE id = 'CC'").fetchone()["show_on_list"] == 1
+
+
+def test_pasting_an_address_into_a_manual_channel_makes_it_live(conn, monkeypatch):
+    """A typed-in address has nothing left to do to it, so it is already up."""
+    _channel(conn, "CD", "manual", state="idle")
+
+    _client(conn, monkeypatch).post(
+        "/channels/CD", data={"url": "https://example.org/meeting",
+                              "show_on_list_sent": "1", "show_on_list": "1"},
+        follow_redirects=False)
+
+    row = conn.execute("SELECT * FROM channel WHERE id = 'CD'").fetchone()
+    assert (row["url"], row["state"]) == ("https://example.org/meeting", "live")
+
+
+# ------------------------------------------------- numbers typed into a form
+
+@pytest.mark.parametrize("field,value,says", [
+    ("capacity", "twenty", "whole number"),
+    ("capacity", "-5", "less than 0"),
+    ("oversell_pct", "-50", "less than 0"),
+    ("oversell_pct", "500", "more than 100"),
+    ("oversell_pct", "a lot", "whole number"),
+])
+def test_a_number_that_is_not_one_is_said_out_loud(conn, monkeypatch, field, value, says):
+    """`int()` on it is a 500 and a composed form the organiser types again.
+
+    A negative margin is the one that matters most: `oversell_pct` is
+    documented never to touch the number the room actually holds, and a
+    negative one silently shrank it.
+    """
+    r = _client(conn, monkeypatch).post(
+        "/events", data={"title": "T", "starts_at": "2026-10-01T19:00", field: value},
+        follow_redirects=False)
+
+    assert r.status_code == 400
+    assert says in r.json()["detail"]
+    assert conn.execute(
+        "SELECT COUNT(*) AS n FROM event WHERE title = 'T'").fetchone()["n"] == 0
+
+
+def test_a_blank_number_still_means_no_limit(conn, monkeypatch):
+    """Uncapped is a real answer, and the commonest one — listing only."""
+    _client(conn, monkeypatch).post(
+        "/events", data={"title": "Uncapped", "starts_at": "2026-10-01T19:00",
+                         "capacity": "", "oversell_pct": "0"}, follow_redirects=False)
+
+    ev = conn.execute("SELECT * FROM event WHERE title = 'Uncapped'").fetchone()
+    assert ev["capacity"] is None
+    assert cap.read(conn, ev["id"]).uncapped
+
+
+@pytest.mark.parametrize("data", [
+    {"capacity_mode": "nonsense"},
+    {"kinds": ["manual"], "oversell_pct": "-1"},
+])
+def test_a_value_the_database_would_reject_is_caught_first(conn, monkeypatch, data):
+    """The CHECK constraint is the backstop, not the error message."""
+    r = _client(conn, monkeypatch).post(
+        "/events", data={"title": "T", "starts_at": "2026-10-01T19:00", **data},
+        follow_redirects=False)
+    assert r.status_code == 400
+
+
+def test_adding_a_platform_checks_the_policy_and_the_platform(conn, monkeypatch):
+    client = _client(conn, monkeypatch)
+    assert client.post("/events/E/channels",
+                       data={"kind": "manual", "policy": "sometimes"},
+                       follow_redirects=False).status_code == 400
+    assert client.post("/events/E/channels", data={"kind": "myspace"},
+                       follow_redirects=False).status_code == 400
+    assert conn.execute("SELECT COUNT(*) AS n FROM channel WHERE event_id = 'E'"
+                        ).fetchone()["n"] == 3          # the three from the fixture

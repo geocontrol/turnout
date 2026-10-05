@@ -206,6 +206,9 @@
         {% elif mine %}
           <input type="hidden" name="credential_id" value="{{ ch.credential_id or '' }}">
         {% endif %}
+        {# The marker travels whether the box is ticked or not, so the handler can
+           tell "unticked" from "this form never asked". #}
+        <input type="hidden" name="show_on_list_sent" value="1">
         <label style="font-size:.85rem;display:flex;gap:7px;align-items:center;margin-bottom:10px">
           <input type="checkbox" name="show_on_list" value="1" style="width:auto"
             {{ 'checked' if ch.show_on_list }}> Show on the public link
