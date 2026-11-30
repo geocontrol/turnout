@@ -28,6 +28,7 @@ all, which is a different question and has to be answered first.
 from __future__ import annotations
 
 import os
+import secrets
 from urllib.parse import urlparse
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -40,7 +41,12 @@ SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 #: leaflets and does not get to be private; `/app/enter` is how a browser is
 #: given the token in the first place, so requiring it there locks everybody
 #: out; `/healthz` is how a supervisor knows the process is alive.
-PUBLIC_PREFIXES = ("/l/", "/healthz", "/app/enter")
+#:
+#: Exact paths and genuine prefixes are kept apart. Matching `/app/enter` as a
+#: prefix would also wave through `/app/enterprise`, or anything else that
+#: one day happens to start the same way.
+PUBLIC_PATHS = ("/healthz", "/app/enter")
+PUBLIC_PREFIXES = ("/l/",)
 
 #: What a browser says about a request it generated itself rather than on
 #: behalf of another site. `none` is a typed-in address or a bookmark.
@@ -130,7 +136,7 @@ class LocalGuard(BaseHTTPMiddleware):
             return self._bad_host(request, host)
 
         path = request.url.path
-        public = path.startswith(PUBLIC_PREFIXES)
+        public = path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES)
 
         if request.method not in SAFE_METHODS:
             origin = request.headers.get("origin")
@@ -148,7 +154,9 @@ class LocalGuard(BaseHTTPMiddleware):
             # beats implying a guarantee this cannot give.
 
         if self.token and not public:
-            if request.cookies.get("turnout_local") != self.token:
+            # Constant time: compared on every request, and `!=` leaks.
+            supplied = request.cookies.get("turnout_local") or ""
+            if not secrets.compare_digest(supplied, self.token):
                 return PlainTextResponse(
                     "Open Turnout from its icon.", status_code=403)
 

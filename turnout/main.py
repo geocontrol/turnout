@@ -15,14 +15,18 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import os
 import secrets
+import threading
+from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, Form, HTTPException, Request
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
+from . import __version__, backup, paths, update
 from . import capacity as cap
 from . import db, service, settings
 from .adapters import (ACCESS_FIELDS, CODES, IMPLEMENTED, KINDS, NAMES,
@@ -31,14 +35,25 @@ from .adapters.base import TimeError, event_timezone, utc_iso
 from .localguard import LocalGuard, configured_hosts
 from .merge import suggest_merges, to_csv_rows
 
-HERE = os.path.dirname(__file__)
-templates = Jinja2Templates(directory=os.path.join(HERE, "templates"))
+#: Desktop mode: launched from an icon rather than a terminal or a container.
+DESKTOP = os.environ.get("TURNOUT_DESKTOP") == "1"
+
+log = logging.getLogger("turnout.main")
+
+templates = Jinja2Templates(directory=str(paths.resource_dir() / "templates"))
 templates.env.filters["from_json"] = lambda v: json.loads(v or "{}")
 templates.env.globals.update(
     NAMES=NAMES, NOTES=NOTES, CODES=CODES, KINDS=KINDS,
     IMPLEMENTED=IMPLEMENTED, can=can, capability=capability,
     capability_rows=service.capability_rows,
     NEEDS_ACCESS=NEEDS_ACCESS, ACCESS_FIELDS=ACCESS_FIELDS,
+    desktop=DESKTOP,
+    version=__version__,
+    # base.html's update banner. A global rather than per-route context
+    # because it belongs on every organiser page; a cached read, because a
+    # page render must never wait on the network. turnout/desktop.py does
+    # the fetching, once per launch, on its own thread.
+    update_available=update.cached,
 )
 
 app = FastAPI(title="Turnout", docs_url=None, redoc_url=None)
@@ -49,16 +64,45 @@ TOKEN = os.environ.get("TURNOUT_TOKEN")
 # Set it if you serve on anything else, or every request answers "bad host".
 PORT = int(os.environ.get("TURNOUT_PORT") or 8100)
 
-# Desktop mode will generate one of these per install and hand it to the
-# browser; other software on the same machine can reach 127.0.0.1 too.
+# Desktop mode generates one of these per install (local_token, below) and
+# hands it to the browser; other software on the same machine can reach
+# 127.0.0.1 too. Outside desktop mode a deployment may set one itself.
 LOCAL_TOKEN = os.environ.get("TURNOUT_LOCAL_TOKEN")
+
+#: Set by POST /app/quit. turnout/desktop.py watches this and stops the server.
+QUIT = threading.Event()
+
+
+def local_token() -> str | None:
+    """This install's browser token, created on first use.
+
+    Written 0600 so other users on a shared machine cannot read it. Only
+    meaningful in desktop mode; the hosted deployment uses TURNOUT_TOKEN.
+    """
+    if not DESKTOP:
+        return None
+    p = paths.token_path()
+    if not p.exists():
+        paths.ensure_data_dir()
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_urlsafe(32))
+    return p.read_text().strip()
+
 
 # Localhost is not a security boundary. The organiser's browser will send
 # requests to 127.0.0.1 for any page they happen to be reading, and these forms
 # are authenticated with a cookie, so without this a hostile page could fire
 # /events/{id}/purge and delete every sign-up Turnout holds.
-app.add_middleware(LocalGuard, port=PORT, token=LOCAL_TOKEN,
-                   hosts=configured_hosts(PORT))
+#
+# Mounted here for every deployment except the desktop one. The launcher
+# (turnout/desktop.py) only learns its port once it has bound one — 8100 may be
+# taken — so it mounts the same guard itself, with the real port and this
+# install's token. Mounting both would leave a guard here expecting 8100 and
+# answering "bad host" to every request on any other port.
+if not DESKTOP:
+    app.add_middleware(LocalGuard, port=PORT, token=LOCAL_TOKEN,
+                       hosts=configured_hosts(PORT))
 
 
 def get_conn():
@@ -82,26 +126,61 @@ def _not_signed_in(request: Request, exc: NotSignedIn) -> Response:
 
 
 def require_organiser(request: Request):
-    """Organiser routes only. The public link list never calls this."""
-    if not TOKEN:
+    """Organiser routes only. The public link list never calls this.
+
+    Two deployments, two secrets. A hosted Turnout sets TURNOUT_TOKEN and
+    that is the check. A desktop Turnout has no TURNOUT_TOKEN, and used to
+    return True to everything — which left /app/restore, a route that
+    replaces the whole database from an upload, standing on LocalGuard alone.
+    LocalGuard is mounted by the launcher, in one line, in another module: a
+    single deletion there would have opened every organiser route with no
+    test noticing. So the route layer checks the same per-install token
+    itself, and the two defences are genuinely two.
+
+    /app/enter is not routed through here — it is the door both cookies come
+    from, and it does its own comparison against the same tokens.
+    """
+    if TOKEN:
+        supplied = (request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+                    or request.cookies.get("turnout_token", ""))
+        # Constant time, because a token is compared on every single request
+        # and the early-exit of `!=` leaks its length and then its content.
+        if not supplied or not secrets.compare_digest(supplied, TOKEN):
+            raise NotSignedIn()
         return True
-    supplied = (request.headers.get("authorization", "").removeprefix("Bearer ").strip()
-                or request.cookies.get("turnout_token", ""))
-    # Constant time, because a token is compared on every single request and
-    # the early-exit of `!=` leaks its length and then its content.
-    if not supplied or not secrets.compare_digest(supplied, TOKEN):
-        raise NotSignedIn()
+    if DESKTOP:
+        expected = local_token() or ""
+        supplied = request.cookies.get("turnout_local", "")
+        if not expected or not secrets.compare_digest(supplied, expected):
+            raise HTTPException(403, "Open Turnout from its icon.")
     return True
 
 
 @app.get("/app/enter", response_class=HTMLResponse)
-def enter(request: Request, next: str = "/"):
-    """The sign-in form.
+def enter(request: Request, next: str = "/", k: str = ""):
+    """The way in: the launch token in desktop mode, the sign-in form otherwise.
 
-    `TURNOUT_TOKEN` used to be settable and then unusable: nothing in the app
-    ever wrote the cookie `require_organiser` reads, so the only ways in were a
-    Bearer header or hand-editing cookies in developer tools.
+    One address for both, because both branches grew a door here and two
+    routes on one path means the first one registered silently wins.
+
+    **Desktop.** The launcher opens `/app/enter?k=<token>`. The token arrives
+    as a query parameter because that is the only thing you can hand a browser
+    you are opening. It does not stay there: a URL lives in history, in the
+    address bar, and in whatever the organiser pastes into a support email. So
+    it is traded for a cookie and redirected away.
+
+    **Hosted.** `TURNOUT_TOKEN` used to be settable and then unusable: nothing
+    in the app ever wrote the cookie `require_organiser` reads, so the only
+    ways in were a Bearer header or hand-editing cookies in developer tools.
     """
+    if DESKTOP and (k or not TOKEN):
+        expected = local_token()
+        if not secrets.compare_digest(k, expected or ""):
+            raise HTTPException(403, "open Turnout from its icon")
+        response = RedirectResponse("/", status_code=303)
+        response.set_cookie("turnout_local", expected, httponly=True,
+                            samesite="lax", path="/")
+        return response
     if not TOKEN:
         return RedirectResponse(next or "/", status_code=303)
     return templates.TemplateResponse(request, "enter.html",
@@ -717,4 +796,104 @@ def qr(slug: str, request: Request):
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True}
+    """Also how a second launch recognises an already-running Turnout."""
+    return {"ok": True, "app": "turnout", "version": __version__}
+
+
+# ----------------------------------------------------------- this computer
+#
+# Only mounted when Turnout was launched from its icon. A hosted deployment
+# has no business offering "quit" or a filesystem path to a log file.
+#
+# The door, /app/enter, is not here: it is shared with the hosted sign-in
+# form and lives beside it, above.
+
+if DESKTOP:
+
+    @app.get("/app", response_class=HTMLResponse)
+    def app_page(request: Request, said: str = "", _=Depends(require_organiser)):
+        return templates.TemplateResponse(request, "app.html", {
+            "version": __version__,
+            "data_dir": str(paths.data_dir()),
+            "backups": sorted((p.name for p in paths.backup_dir().glob("*.zip")),
+                              reverse=True)[:10],
+            "update_check": update.enabled(),
+            "said": said,
+        })
+
+    @app.post("/app/backup")
+    def app_backup(include_credentials: str = Form(""), _=Depends(require_organiser)):
+        archive = backup.write(get_conn(), paths.backup_dir(),
+                               include_credentials=bool(include_credentials))
+        return RedirectResponse(f"/app?said=Backed+up+to+{archive.name}", status_code=303)
+
+    @app.post("/app/restore")
+    async def app_restore(file: UploadFile = File(...), _=Depends(require_organiser)):
+        global _conn
+        paths.ensure_data_dir()
+        staged = paths.backup_dir() / "incoming.zip"
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(await file.read())
+        try:
+            safety = backup.restore(staged, Path(paths.db_path()), get_conn(),
+                                    paths.backup_dir())
+        except backup.Unsupported:
+            return RedirectResponse(
+                "/app?said=That+backup+was+written+by+a+newer+Turnout+than+this+one",
+                status_code=303)
+        except ValueError:
+            return RedirectResponse("/app?said=That+file+is+not+a+Turnout+backup",
+                                    status_code=303)
+        except Exception:  # a full disk must not brick the app
+            # restore() closes the connection before it copies anything, so
+            # anything escaping it leaves _conn pointing at a closed handle.
+            # Letting that propagate turned one failed restore into a 500 on
+            # every organiser page afterwards, which from where the volunteer
+            # sits looks exactly like having destroyed the database.
+            log.exception("restore failed")
+            return RedirectResponse(
+                "/app?said=The+restore+did+not+finish.+Your+data+has+not+been+changed.",
+                status_code=303)
+        finally:
+            # Order matters. This cannot fail, and it is the thing that stops
+            # a closed handle outliving the request; anything after it might
+            # fail and must not be allowed to skip it.
+            _conn = None  # cheap to reopen; never leave a closed handle here
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                # Windows antivirus still holding the upload, a read-only
+                # backups directory. By here the restore has either worked or
+                # already been reported, and the next one overwrites this file
+                # anyway — a staging file nobody could delete is not something
+                # to put in front of a volunteer.
+                log.warning("could not remove the staged upload %s", staged,
+                            exc_info=True)
+        return RedirectResponse(
+            f"/app?said=Restored.+Your+previous+data+is+in+{safety.name}",
+            status_code=303)
+
+    @app.post("/app/update-check")
+    def app_update_check(on: str = Form(""), _=Depends(require_organiser)):
+        update.set_enabled(bool(on))
+        return RedirectResponse("/app?said=Saved", status_code=303)
+
+    @app.get("/app/log", response_class=PlainTextResponse)
+    def app_log(_=Depends(require_organiser)):
+        """The last of the log, because there is no terminal to read it in."""
+        try:
+            return paths.log_path().read_text()[-200_000:]
+        except OSError:
+            return "No log yet."
+
+    @app.post("/app/quit", response_class=HTMLResponse)
+    def app_quit(request: Request, _=Depends(require_organiser)):
+        QUIT.set()
+        return templates.TemplateResponse(request, "app.html", {
+            "stopped": True,
+            "version": __version__,
+            "data_dir": str(paths.data_dir()),
+            "backups": [],
+            "update_check": update.enabled(),
+            "said": "",
+        })

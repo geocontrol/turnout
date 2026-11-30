@@ -41,6 +41,10 @@ def client(token=None, port=PORT, hosts=None):
     def enter():
         return {"entered": True}
 
+    @app.get("/app/enterprise")
+    def enterprise():
+        return {"enterprise": True}
+
     app.add_middleware(LocalGuard, port=port, token=token, hosts=hosts)
     return TestClient(app, base_url=f"http://127.0.0.1:{port}")
 
@@ -201,6 +205,11 @@ def test_the_routes_that_must_never_need_the_token(path):
     app.add_middleware(LocalGuard, port=PORT, token="s3cret")
     c = TestClient(app, base_url=ORIGIN)
     assert c.get(path).status_code == 200
+
+
+def test_app_enterprise_is_not_exempt_from_the_token():
+    """Only /app/enter itself is the door; a longer path that starts the same is not."""
+    assert client(token="s3cret").get("/app/enterprise").status_code == 403
 
 
 def test_the_host_check_still_applies_to_the_public_page():
