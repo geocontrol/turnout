@@ -32,7 +32,8 @@ import json
 
 import httpx
 
-from .base import RemoteSignup, Result, register, utc_iso
+from .base import (HttpError, RemoteSignup, Result, event_timezone,
+                   redact, register, utc_iso, wants_no_cap)
 
 BASE = "https://public-api.luma.com"
 
@@ -50,6 +51,8 @@ STATUS = {
     "declined": "cancelled",
 }
 SKIP = {"invited"}
+
+PAGES = 20          # 100 per page: 2000 guests, then it says so
 
 
 @register
@@ -86,18 +89,51 @@ class LumaAdapter:
                 msg = body.get("message") or body.get("error") or r.text
             except Exception:
                 msg = r.text[:300]
-            raise RuntimeError(f"{r.status_code}: {msg}")
+            raise HttpError(r.status_code, redact(str(msg), self.key))
         return r.json() if r.content else {}
+
+    def close(self) -> None:
+        """Give the connection pool back; one is built per channel per request."""
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
     def check(self) -> str:
         """What this key opens, in words the organiser can recognise."""
         cal = self._call("GET", "/v1/calendars/get")
         return f"calendar {cal.get('name') or cal.get('slug') or cal.get('id')}"
 
+    def remote_state(self, channel: dict) -> dict | None:
+        """What Luma says about the event Turnout recorded.
+
+        The capability matrix declared `live: yes` for Luma from the start, but
+        there was no method here to honour it — so `recheck_listings` skipped
+        Luma entirely and an event deleted on Luma kept its address on the
+        public page forever. `/v1/events/get` is the same call `_event_url`
+        already makes.
+        """
+        eid = channel.get("external_id")
+        if not eid:
+            return None
+        try:
+            data = self._call("GET", "/v1/events/get", params={"event_id": eid})
+        except HttpError as exc:
+            if exc.status_code in (404, 410):
+                return {"state": "gone", "status": "not found", "url": ""}
+            raise
+        ev = data.get("event") or data          # returned both ways over time
+        url = ev.get("url") or ""
+        # Luma has no draft step, so anything it still answers for is live. A
+        # visibility it won't show to the public is the one exception worth
+        # catching: a page nobody outside the calendar can open is not a channel.
+        if (ev.get("visibility") or "public").lower() not in ("public", ""):
+            return {"state": "draft", "status": ev.get("visibility", ""), "url": url}
+        return {"state": "live", "status": "live", "url": url}
+
     # ------------------------------------------------------------- payload
 
     def _event_payload(self, event: dict) -> dict:
-        tz = event.get("timezone") or "Europe/London"
+        tz = event_timezone(event)
         body = {
             "name": event["title"],
             "timezone": tz,
@@ -121,6 +157,12 @@ class LumaAdapter:
         if policy == "open":
             # Leave it open when the room fills: no ceiling for Luma to enforce.
             return {"max_capacity": None, "waitlist_status": "disabled"}
+        if wants_no_cap(event, quantity):
+            # The limit came off the event. Luma holds a number, so the number
+            # has to be cleared explicitly — omitting the field left the old
+            # ceiling in place and reported the update as done.
+            return {"max_capacity": None,
+                    "waitlist_status": "disabled"}
         total = quantity if quantity is not None else event.get("capacity")
         out = {"waitlist_status": "enabled" if policy == "waitlist" else "disabled"}
         if total:
@@ -166,7 +208,7 @@ class LumaAdapter:
             return Result.failed("not published here yet")
         try:
             payload = {"event_id": eid, **self._event_payload(event)}
-            if quantity is not None:
+            if quantity is not None or wants_no_cap(event, quantity):
                 payload.update(self._capacity_payload(event, channel, quantity))
             # Notifications stay on: a moved venue or time is news the people
             # already signed up need, and Luma is the one holding their email.
@@ -199,21 +241,40 @@ class LumaAdapter:
         if not eid:
             return []
         out: list[RemoteSignup] = []
-        cursor, page = None, 0
-        while page < 20:                       # hard stop: no unbounded paging
+        self.incomplete = ""
+        cursor, page, nameless = None, 0, 0
+        while page < PAGES:
             params: dict = {"event_id": eid, "pagination_limit": 100}
             if cursor:
                 params["pagination_cursor"] = cursor
-            data = self._call("GET", "/v1/events/guests/list", params=params)
+            try:
+                data = self._call("GET", "/v1/events/guests/list", params=params)
+            except Exception as exc:
+                if not out:
+                    raise
+                self.incomplete = f"stopped early after {len(out)}: {exc}"
+                return out
             for entry in data.get("entries", []):
                 g = entry.get("guest") or entry     # carried both ways over time
                 approval = (g.get("approval_status") or "").lower()
                 if approval in SKIP:
                     continue
+                email = g.get("user_email") or g.get("email")
+                # The id is what a sign-up is matched on between syncs. An empty
+                # one made every unidentifiable guest the same row, so the list
+                # showed one person where there were nine. The email is the next
+                # best stable key; with neither, the row is counted and named as
+                # unreadable rather than silently merged into its neighbour.
+                ident = str(g.get("id") or g.get("api_id") or "")
+                if not ident and email:
+                    ident = f"email:{email.strip().lower()}"
+                if not ident:
+                    nameless += 1
+                    continue
                 out.append(RemoteSignup(
-                    external_id=str(g.get("id") or g.get("api_id") or ""),
+                    external_id=ident,
                     name=_name(g),
-                    email=g.get("user_email") or g.get("email"),
+                    email=email,
                     status=STATUS.get(approval, "going"),
                     created_at=g.get("registered_at") or g.get("joined_at"),
                 ))
@@ -221,6 +282,13 @@ class LumaAdapter:
             if not data.get("has_more") or not cursor:
                 break
             page += 1
+        else:
+            self.incomplete = (f"read the first {len(out)} and there are more — "
+                               f"Turnout stops at {PAGES} pages of 100")
+        if nameless:
+            self.incomplete = ((self.incomplete + "; ") if self.incomplete else "") + (
+                f"{nameless} guest(s) came back with no id and no email and "
+                "could not be counted")
         return out
 
     def delete_signups(self, event: dict, channel: dict) -> Result:

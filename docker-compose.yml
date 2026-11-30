@@ -1,9 +1,28 @@
 services:
   turnout:
     build: .
-    ports: ["8100:8100"]
+    # Bound to the loopback interface, not every interface. `"8100:8100"` means
+    # 0.0.0.0:8100 on the host, which published the organiser app — /access,
+    # where platform API keys are added, and every sign-up's name and email —
+    # to the whole network. If you need it reachable from elsewhere, put a
+    # reverse proxy with TLS in front and name it in TURNOUT_HOSTS below.
+    ports: ["127.0.0.1:8100:8100"]
     volumes: ["./data:/app/data"]
     environment:
       TURNOUT_DB: /app/data/turnout.db
-      # TURNOUT_TOKEN: set this to require a token on the organiser routes
+
+      # The port the browser uses, which is what arrives in the Host header.
+      # Change it here if you change the mapping above, or every request is
+      # answered "bad host".
+      TURNOUT_PORT: 8100
+
+      # REQUIRED if anything but you can reach the host. Without it the
+      # organiser app has no sign-in at all. Generate one with:
+      #   python -c "import secrets; print(secrets.token_urlsafe(32))"
+      # Then open http://127.0.0.1:8100/app/enter and paste it in.
+      # TURNOUT_TOKEN: ""
+
+      # Extra Host values to answer to, comma separated, as the browser sends
+      # them. Only needed behind a reverse proxy — e.g. "turnout.union.org".
+      # TURNOUT_HOSTS: ""
     restart: unless-stopped

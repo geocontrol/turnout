@@ -40,9 +40,59 @@ computer's application-data folder instead.
 | `/l/{slug}` | **the public page** — no auth, no cookies, no JavaScript |
 | `/l/{slug}/qr.svg` | QR for the poster |
 | `/l/{slug}.ics` | add to calendar |
+| `/settings` | which platforms this installation offers |
+| `/access` | the keys and tokens themselves |
 
-Set `TURNOUT_TOKEN` to require a token on the organiser routes. The public
-page never checks it.
+Set `TURNOUT_TOKEN` to require a token on the organiser routes, then sign in
+at `/app/enter`. The public page never checks it.
+
+If you serve on another port, set `TURNOUT_PORT` to match — it is what arrives
+in the `Host` header, and a request that doesn't match is refused. Behind a
+reverse proxy, name it in `TURNOUT_HOSTS`.
+
+## Localhost is not a security boundary
+
+Binding to 127.0.0.1 keeps other machines out. It does nothing about the
+organiser's own browser, which will send requests to 127.0.0.1 on behalf of any
+page they happen to be reading — and these forms are authenticated with a
+cookie, so those requests would arrive authenticated. `POST
+/events/{id}/purge` deletes every sign-up Turnout holds.
+
+`turnout/localguard.py` sits in front of everything and asks three questions:
+the `Host` must be one of ours, so a name somebody else controls that resolves
+to 127.0.0.1 is refused; an unsafe method must not have come from another site,
+by `Origin` and `Sec-Fetch-Site`; and in desktop mode the caller must hold the
+per-install token, because other software on the same machine can reach
+127.0.0.1 too. The sign-in cookie is `HttpOnly` and `SameSite=strict`, which is
+a second answer to the same question.
+
+What it does not catch, said plainly: a request with no `Origin` and no
+`Sec-Fetch-Site` at all is let through. Every browser in use sends `Origin` on
+a cross-origin form post, so what is left is a script or a command line — which
+this never kept out, and for which `TURNOUT_TOKEN` is the answer.
+
+## Which platforms you see
+
+A fresh installation offers **Eventbrite, Luma, Ticket Tailor, Action Network
+and Meetup**. The rest — the typed-in link, Facebook, atproto — are built and
+available, but switched off, because a group that uses one platform should not
+have to read past seven others to find it.
+
+`/settings` turns them on and off. Two rules there:
+
+- **Turning one off hides it from the lists you pick from. It does not touch
+  events that already use it.** An existing channel keeps its address, its
+  sign-ups and its place on the public page — a listing with a poster pointing
+  at it is not something a settings screen gets to retire. Anything still in use
+  is marked, and the home screen keeps showing it as *switched off* rather than
+  dropping it, because understating what is live is worse than a longer list.
+- **A platform already on an event can still be re-added to that event**, so a
+  channel removed by accident is not unrecoverable.
+
+The typed-in link is off deliberately, not as an oversight: the groups this is
+for are expected to use Eventbrite, and some of them Meetup and Luma, rather
+than to put a page up themselves and paste the address back. It is a tick away
+if that changes.
 
 ## The three steps, and what each gets you
 
@@ -50,10 +100,13 @@ page never checks it.
 every place it should appear and paste in addresses you made yourself. You
 get a public page listing all of them, a QR code, and a calendar file.
 
-This works with **no API access to anything**. For a group with no budget it
-may be all they ever use, so it is built as the main path rather than a
-fallback. The printed URL never changes, which means a poster stays correct
-when you add a platform later.
+This works with **no API access to anything**, and it is how every platform
+Turnout cannot drive yet behaves — so it stays a first-class path in the code
+rather than a placeholder. It is **switched off by default** on the settings
+screen, because the groups this is for are expected to publish through
+Eventbrite rather than to make a page themselves; turn it on there if yours
+would. The printed URL never changes either way, which means a poster stays
+correct when you add a platform later.
 
 **2 — Eventbrite.** Add a private token and Turnout creates the listing
 itself: draft, free ticket class, publish. Edits push through. Closing
@@ -122,6 +175,12 @@ finishes that event rather than making a second one. Two listings for one
 meeting is the mistake with no undo: the posters are already printed, and
 they point at whichever.
 
+**And a list too long to read says so.** Every platform is paged with a hard
+stop, and reaching it is reported rather than returned as a complete list —
+"no change" for a sold-out event that lost everybody past the limit is the
+failure that looks most like success. A failure partway through keeps the pages
+already read instead of discarding them.
+
 **And the platform is asked, not assumed.** Turnout's own state records what
 happened when it last called; it cannot know somebody deleted the event on
 the platform since. *Check listings and fetch sign-ups* asks. A listing that
@@ -174,6 +233,8 @@ turnout/
   merge.py        identity merging and merge suggestions
   service.py      publish, push, close, sync, promote, purge
   main.py         HTTP: organiser app + public page
+  localguard.py   Host, cross-site and token checks in front of all of it
+  settings.py     installation-wide settings: which platforms are offered
   adapters/
     base.py       capability matrix, Result type, shared UTC conversion
     manual.py     typed-in links, and assisted Facebook
@@ -183,15 +244,78 @@ turnout/
     actionnetwork.py  reads RSVPs back out of the group's own list
   templates/      base, index, event, list; _fields.html is the event's own
                   fields, rendered by both the start form and the event page
-tests/            65 tests, no network
+tests/            161 tests, no network
+                  test_localguard.py is the guard on its own
 ```
 
 ## Status
 
 - Steps 1 and 3 are exercised end to end.
-- The Eventbrite adapter is tested against a recorded transport but **has not
-  been run against a live Eventbrite organisation**. Verify the attendee
-  status strings and the ticket-class field names on first real use.
+- **The clock.** The event carries its own timezone, chosen on the form, and
+  every platform is told the instant in UTC converted from it. A build that
+  cannot do that conversion — one with no timezone database, which is what a
+  packaged app on Windows is without `tzdata` — now refuses the publish
+  instead of sending the wall-clock time as though it were UTC. That is why
+  `tzdata` is a dependency rather than a suggestion.
+- **Taking a capacity off** reaches Luma, which can hold no ceiling. Eventbrite
+  and Ticket Tailor hold a number and there is no value either adapter can send
+  that means "no limit", so the push reports the limit as still set and names
+  where to change it, rather than reporting success.
+- **Eventbrite: the read path is verified against a live organisation**
+  (2026-10-05, one organisation, 45 attendees across 2 events). What the probe
+  confirmed, and what it could not:
+
+  | | |
+  | --- | --- |
+  | Attendee statuses | `Attending` and `Checked In`, both counted as going — correct |
+  | `cancelled` / `refunded` | **real booleans on the record**, which is the robust path: `_status()` checks the flags before the strings, so cancellation does not rest on guessing wording |
+  | Ticket class fields | all of them — `quantity_total`, `free`, `sales_end`, `quantity_sold`, `minimum_quantity`, `maximum_quantity` |
+  | Attendee pagination | `has_more_items` and `continuation` both present |
+  | `profile.name` / `profile.email` | both present |
+  | Event statuses | `completed`, `live` — both known to `remote_state()` |
+
+  **Still unverified: the write path.** Nothing on that account was created by
+  Turnout, so create, ticket class, publish and the close that moves `sales_end`
+  have not run against a real organisation. `--write-probe` does that, by making
+  a throwaway draft and deleting it again:
+
+  ```bash
+  python tools/probe_eventbrite.py --write-probe              # draft only
+  python tools/probe_eventbrite.py --write-probe --publish    # and publish it
+  ```
+
+  It asks before it starts, and again before publishing, because a draft is not
+  publicly visible and a published event is. It only ever deletes the event it
+  created in that run. It also settles the capacity question below, and confirms
+  that a deleted event reads as `gone` — which is what `recheck_listings()`
+  relies on to stop the public page advertising a listing that is no longer
+  there, and which is currently inferred from a 404 rather than observed.
+
+  Also unverified: no cancelled or refunded attendee has been seen, so the
+  `Not Attending` and `Deleted` string arms of `_status()` are still read from
+  documentation. The flags make that a second line of defence rather than the
+  only one.
+
+  Also seen: `capacity_is_custom` is `false` on that event. That is the default
+  for an event made in Eventbrite's own interface and **is not evidence that
+  Eventbrite ignores the capacity `_event_payload()` sends** — no Turnout-made
+  event exists there to check. Settle it by publishing one through Turnout and
+  running `python tools/probe_eventbrite.py --event <id>` against it. If
+  capacity turns out to be derived from the ticket classes, the cap is still
+  enforced, because `quantity_total` is set too.
+
+  To re-run the probe:
+
+  ```bash
+  export TURNOUT_EB_TOKEN=...          # the private token, not the public one
+  python tools/probe_eventbrite.py
+  ```
+
+  Every call it makes is a GET, so it is safe to point at an account with real
+  events in it, and it never prints a name or an email address — only which
+  keys are present and the status strings themselves. It exits non-zero when
+  something contradicts what the adapter assumes.
+
 - The Luma adapter is written against the published v1 description
   (`https://public-api.luma.com/openapi.json`) and tested the same way, but
   **has not been run against a live Luma Plus calendar**. Verify the guest
@@ -199,11 +323,19 @@ tests/            65 tests, no network
   most groups this remains the paid option and step 1 remains the main path.
 - The Ticket Tailor adapter is written against the v1 documentation and
   tested the same way, but **has not been run against a live box office**.
-  Verify the ticket-type fields on first real use.
+  Verify the ticket-type fields on first real use, and two things in
+  particular: `waitlist_active` goes out form-encoded as the four characters
+  `false` on the reading that the field is a string enum, and if it is really a
+  boolean then every truthy check at the far end reads that as *on* — one line
+  in `_waitlist` either way. And `event_series_id` is used as the filter on
+  `/v1/issued_tickets`; if that is the wrong parameter name and unknown ones are
+  ignored, the read returns the whole box office and other events' attendees
+  would merge into this one.
 - The Action Network adapter is written against the v2 documentation and
   tested the same way, but **has not been run against a live API key**.
   Verify the attendance statuses on first real use. API access needs partner
-  status.
+  status. A person the API won't give up is no longer cached as empty: the
+  RSVP is kept nameless for that pass and filled in on the next fetch.
 - Not yet built: Meetup, atproto publishing, pushing sign-ups back into
   Action Network, evidence export, OAuth. Their capabilities are declared so
   the interface can be honest about what is coming; selecting one today gets

@@ -1,0 +1,67 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.10 is the floor the packaging plan sets — the codebase uses PEP 604
+        # unions. 3.12 is what the Dockerfile and Briefcase will ship.
+        python: ["3.10", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      # pytest is a dev dependency, not a runtime one: requirements.txt is the
+      # pinned set that ships, and requirements-dev.txt drags in Briefcase.
+      - run: pip install -r requirements.txt pytest
+
+      - name: Run the suite
+        # The tests touch no network and no real database, so there is nothing
+        # to configure and nothing to clean up. If this ever needs a service,
+        # something has been let in that shouldn't have been.
+        run: python -m pytest tests -q
+
+      - name: Check nothing unused crept in
+        run: |
+          pip install pyflakes
+          # adapters/__init__.py is deliberately a re-export surface.
+          found=$(python -m pyflakes turnout/ tests/ \
+                  | grep -v 'adapters/__init__.py' || true)
+          if [ -n "$found" ]; then echo "$found"; exit 1; fi
+
+  no-network:
+    # The suite's own promise, enforced rather than trusted: a test that
+    # reaches a real platform would pass here today and fail in a tunnel, on a
+    # train, or on the laptop of the volunteer this is built for.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      # pytest is a dev dependency, not a runtime one: requirements.txt is the
+      # pinned set that ships, and requirements-dev.txt drags in Briefcase.
+      - run: pip install -r requirements.txt pytest
+      - name: Run the suite with outbound traffic blocked
+        run: |
+          sudo iptables -P OUTPUT DROP
+          sudo iptables -A OUTPUT -o lo -j ACCEPT
+          python -m pytest tests -q

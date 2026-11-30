@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="wrap">
+
+  <h1>Settings</h1>
+  <p class="hint" style="max-width:64ch;margin-top:0">
+    Decisions about this copy of Turnout, rather than about any one event.
+  </p>
+
+  {% if saved %}
+  <div class="banner info">
+    <div class="grow">Saved — {{ saved }} platform{{ '' if saved == '1' else 's' }} on offer.</div>
+  </div>
+  {% endif %}
+
+  <form method="post" action="/settings">
+    <div class="card">
+      <h2>Platforms on offer</h2>
+      <p class="hint" style="margin-top:0;max-width:64ch">
+        Which platforms appear when you start an event or add a channel. A group
+        that only ever uses one should not have to read past seven others.
+      </p>
+      <p class="hint" style="max-width:64ch">
+        <b>Turning one off hides it from those lists; it does not touch events
+        that already use it.</b> An existing channel keeps its address, its
+        sign-ups and its place on the public page — a listing with a poster
+        pointing at it is not something this screen gets to retire. Anything
+        still in use is marked below, and stays visible on the event itself.
+      </p>
+
+      <div class="grid" style="margin-top:14px">
+      {% for p in platforms %}
+        <div style="border:1.5px solid var(--rule);padding:12px">
+          <label style="display:flex;gap:9px;align-items:flex-start;cursor:pointer">
+            <input type="checkbox" name="platforms" value="{{ p.kind }}"
+              style="width:auto;margin-top:4px" {{ 'checked' if p.on }}>
+            <span class="mono" style="border:1.5px solid var(--ink);padding:2px 5px;font-size:.75rem">{{ p.code }}</span>
+            <span style="flex:1;min-width:0;font-weight:700">{{ p.name }}</span>
+            {% if not p.built %}
+              <span class="state s-idle">not built yet</span>
+            {% elif p.kind in defaults %}
+              <span class="state s-live">on by default</span>
+            {% endif %}
+          </label>
+
+          {% if p.in_use %}
+          <p class="hint" style="margin:7px 0 0">
+            <b>{{ p.in_use }} channel{{ '' if p.in_use == 1 else 's' }} using it.</b>
+            {% if not p.on %}Switched off, and those keep working.{% endif %}
+          </p>
+          {% endif %}
+
+          {% if p.note %}<p class="hint">{{ p.note }}</p>{% endif %}
+        </div>
+      {% endfor %}
+      </div>
+
+      <p class="hint" style="margin:14px 0 0">
+        On a fresh installation these are on:
+        {% for k in defaults %}<b>{{ k }}</b>{{ ", " if not loop.last }}{% endfor %}.
+      </p>
+    </div>
+
+    <button type="submit" class="hot">Save settings</button>
+    <a class="btn ghost" href="/">Back to events</a>
+  </form>
+
+  <div class="card" style="margin-top:15px">
+    <h2>Platform access</h2>
+    <p class="hint" style="margin-top:0;max-width:64ch">
+      The keys and tokens themselves live on their own screen, because they are
+      secrets and these are not.
+    </p>
+    <p style="margin:0"><a class="btn ghost" href="/access">Manage platform access</a></p>
+  </div>
+
+</div>
+{% endblock %}

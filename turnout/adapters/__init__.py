@@ -20,8 +20,14 @@ IMPLEMENTED = {"manual", "facebook", "eventbrite", "luma", "actionnetwork",
 # Kinds that need saved access before Turnout can drive them. A channel of
 # one of these kinds without a credential is not broken — it just behaves
 # like a typed-in link until access is added.
-NEEDS_ACCESS = {"eventbrite", "luma", "meetup", "atproto", "actionnetwork",
-                "tickettailor"}
+#
+# Only kinds that are also IMPLEMENTED belong here. `atproto` and `meetup`
+# used to be listed, which trapped them: `needs_access` short-circuits publish
+# before the manual fallback can run, so the channel was told forever to "add
+# it under Access" — and the home screen offers no access form for a kind that
+# isn't built, so there was nowhere to go. They now behave like the typed-in
+# link this module already promises.
+NEEDS_ACCESS = {"eventbrite", "luma", "actionnetwork", "tickettailor"}
 
 # What to ask for, per kind, so the form can be specific rather than generic.
 ACCESS_FIELDS = {

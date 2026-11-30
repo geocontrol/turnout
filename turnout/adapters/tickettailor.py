@@ -38,7 +38,8 @@ import json
 
 import httpx
 
-from .base import RemoteSignup, Result, register
+from .base import (HttpError, RemoteSignup, Result, redact, register,
+                   wants_no_cap)
 
 BASE = "https://api.tickettailor.com"
 
@@ -47,7 +48,12 @@ BASE = "https://api.tickettailor.com"
 # fills the room twice over, which is worse than one counted early.
 STATUS = {"valid": "going", "voided": "cancelled"}
 
-PAGES = 20                      # 100 per page: 2000 tickets, then it stops
+PAGES = 20                      # 100 per page: 2000 tickets, then it says so
+
+# Statuses that mean the page is no longer there for anybody to open. Anything
+# unrecognised is left as live: wrongly clearing an address lets the next
+# Publish make a second listing, which is the mistake with no undo.
+GONE = {"cancelled", "canceled", "archived", "deleted"}
 
 
 @register
@@ -86,9 +92,15 @@ class TicketTailorAdapter:
                 msg = body.get("message") or body.get("error_code") or r.text
             except Exception:
                 msg = r.text[:300]
-            raise RuntimeError(f"{r.status_code}: {msg}")
+            raise HttpError(r.status_code, redact(str(msg), self.key))
         body = r.json() if r.content else {}
         return body if isinstance(body, dict) else {"data": body}
+
+    def close(self) -> None:
+        """Give the connection pool back; one is built per channel per request."""
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
     def check(self) -> str:
         """Which box office this key opened.
@@ -105,21 +117,29 @@ class TicketTailorAdapter:
 
         `sales_closed` counts as live: the page is still there and still
         readable, which is the whole point of closing rather than deleting.
+
+        A cancelled or archived series is not. Treating every non-draft status
+        as live meant only an outright 404 was ever noticed, so a series called
+        off in the box office kept its address on the public page and kept
+        sending people to it.
         """
         sid = channel.get("external_id")
         if not sid:
             return None
         try:
             body = self._call("GET", f"/v1/event_series/{sid}")
-        except Exception as exc:
-            if "404" in str(exc):
+        except HttpError as exc:
+            if exc.status_code in (404, 410):
                 return {"state": "gone", "status": "not found", "url": ""}
             raise
         series = body.get("data") or body
         status = (series.get("status") or "").lower()
+        url = series.get("url", "")
+        if status in GONE:
+            return {"state": "gone", "status": status, "url": url}
         if status == "draft":
-            return {"state": "draft", "status": status, "url": series.get("url", "")}
-        return {"state": "live", "status": status, "url": series.get("url", "")}
+            return {"state": "draft", "status": status, "url": url}
+        return {"state": "live", "status": status, "url": url}
 
     # ------------------------------------------------------------- payload
 
@@ -188,6 +208,12 @@ class TicketTailorAdapter:
             return carry(exc)
 
         try:
+            if sid and not made_it_now and quantity is not None:
+                # Resuming a publish that already made the series. The capacity
+                # may have been edited in between, and the series payload is
+                # where the limit lives — skipping it republished the old number.
+                self._call("POST", f"/v1/event_series/{sid}",
+                           data=self._series_payload(event, channel, quantity))
             if not occ:
                 occurrence = self._one(self._call(
                     "POST", f"/v1/event_series/{sid}/events",
@@ -225,7 +251,16 @@ class TicketTailorAdapter:
             if occ:
                 self._call("POST", f"/v1/event_series/{sid}/events/{occ}",
                            data=self._occurrence_payload(event))
-            return Result.done("updated " + (", ".join(changed) or "event"))
+            message = "updated " + (", ".join(changed) or "event")
+            if wants_no_cap(event, quantity) and "capacity" in changed:
+                # Nothing here can send "no limit": the field holds a number.
+                # Calling it done left the old ceiling turning people away from
+                # a room that had got bigger.
+                return Result.needs_you(
+                    message + " — but the ticket limit is still set on Ticket "
+                    "Tailor. Raise or remove it in the box office; Turnout can "
+                    "set a number but not take one off.")
+            return Result.done(message)
         except Exception as exc:
             return Result.failed(str(exc))
 
@@ -253,12 +288,19 @@ class TicketTailorAdapter:
         if not sid:
             return []
         out: list[RemoteSignup] = []
+        self.incomplete = ""
         after, page = None, 0
         while page < PAGES:
             params = {"event_series_id": sid, "limit": 100}
             if after:
                 params["starting_after"] = after
-            data = self._call("GET", "/v1/issued_tickets", params=params)
+            try:
+                data = self._call("GET", "/v1/issued_tickets", params=params)
+            except Exception as exc:
+                if not out:
+                    raise
+                self.incomplete = f"stopped early after {len(out)}: {exc}"
+                return out
             tickets = data.get("data") or []
             for t in tickets:
                 out.append(RemoteSignup(
@@ -274,6 +316,9 @@ class TicketTailorAdapter:
             if not after:
                 break
             page += 1
+        else:
+            self.incomplete = (f"read the first {len(out)} and there are more — "
+                               f"Turnout stops at {PAGES} pages of 100")
         return out
 
     def delete_signups(self, event: dict, channel: dict) -> Result:
@@ -314,6 +359,14 @@ def _waitlist(channel: dict) -> str:
     `no_tickets_available` is the one that matches "waiting list when it
     fills" — plain `true` would show a waiting list while there are still
     tickets, which is not what anybody asked for.
+
+    **Verify `"false"` on first live use.** This field is sent form-encoded, so
+    it goes out as the four characters `false`, on the reading that the field is
+    a string enum whose members are `no_tickets_available` and `false`. If it is
+    instead a boolean, every truthy check on the far end would read `"false"` as
+    *on* and open a waiting list for the two policies that asked for it off —
+    and `update` re-sends it on every edit. One line to change here either way;
+    guessing without a live box office would be the same coin toss.
     """
     return "no_tickets_available" if (channel.get("policy") or "waitlist") == "waitlist" \
         else "false"

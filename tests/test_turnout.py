@@ -337,6 +337,11 @@ def test_removing_access_leaves_channels_intact(conn):
 
 
 def test_home_screen_says_what_publishing_is_actually_available(conn):
+    from turnout import settings
+    from turnout.adapters import KINDS
+
+    settings.set_enabled_kinds(conn, KINDS)      # this test is about all of them
+
     """The home screen describes this installation, not the capability matrix.
 
     An unbuilt adapter must never offer an access form, and a platform whose
@@ -662,12 +667,17 @@ def test_action_network_purge_says_the_rsvps_are_beyond_reach():
 # ------------------------------------------------------ the whole first page
 
 def _client(conn, monkeypatch):
-    """The app, talking to the test database. In-process, no network."""
+    """The app, talking to the test database. In-process, no network.
+
+    The base URL is a real one the guard will answer to: LocalGuard checks the
+    Host header on every request, and TestClient's default `testserver` is
+    exactly the kind of name it exists to refuse.
+    """
     from fastapi.testclient import TestClient
     from turnout import main
 
     monkeypatch.setattr(main, "_conn", conn)
-    return TestClient(main.app)
+    return TestClient(main.app, base_url=f"http://127.0.0.1:{main.PORT}")
 
 
 def test_every_option_for_creating_an_event_is_on_the_first_page(conn, monkeypatch):
@@ -678,10 +688,18 @@ def test_every_option_for_creating_an_event_is_on_the_first_page(conn, monkeypat
                   "address", "accessibility", "capacity", "oversell_pct",
                   "capacity_mode", "contact"):
         assert f'name="{field}"' in page, field
-    # and every platform, tickable, with an address box for one already made
-    for kind in KINDS:
+    # and every platform this installation offers, tickable, with an address
+    # box for one the organiser already made themselves
+    from turnout import settings
+
+    offered = settings.enabled_kinds(conn)
+    assert offered, "a fresh installation has to offer something"
+    for kind in offered:
         assert f'name="kinds" value="{kind}"' in page, kind
         assert f'name="url_{kind}"' in page, kind
+    # and nothing it does not offer
+    for kind in set(KINDS) - set(offered):
+        assert f'name="kinds" value="{kind}"' not in page, kind
 
 
 def test_one_submit_makes_the_event_and_the_places_it_goes(conn, monkeypatch):
@@ -694,8 +712,8 @@ def test_one_submit_makes_the_event_and_the_places_it_goes(conn, monkeypatch):
         "address": "2 High Street", "accessibility": "Step-free",
         "contact": "hello@union.org", "capacity": "120", "oversell_pct": "20",
         "capacity_mode": "allocated",
-        "kinds": ["eventbrite", "manual"],
-        "url_manual": "https://example.org/our-page",
+        "kinds": ["eventbrite", "luma"],
+        "url_luma": "https://example.org/our-page",
     }, follow_redirects=False)
 
     ev = dict(conn.execute(
@@ -706,21 +724,20 @@ def test_one_submit_makes_the_event_and_the_places_it_goes(conn, monkeypatch):
 
     made = {r["kind"]: dict(r) for r in conn.execute(
         "SELECT * FROM channel WHERE event_id = ?", (ev["id"],))}
-    assert set(made) == {"eventbrite", "manual"}
-    # an address typed in is already live; there is nothing left to do to it
-    assert made["manual"]["state"] == "live"
+    assert set(made) == {"eventbrite", "luma"}
+    assert made["luma"]["url"] == "https://example.org/our-page"
     assert made["eventbrite"]["state"] == "idle"
 
 
 def test_creating_ignores_a_platform_turnout_does_not_know(conn, monkeypatch):
     client = _client(conn, monkeypatch)
     client.post("/events", data={"title": "Quiet one", "starts_at": "2026-10-02T19:00",
-                                 "kinds": ["manual", "not-a-platform"]})
+                                 "kinds": ["eventbrite", "not-a-platform"]})
 
     ev = dict(conn.execute("SELECT * FROM event WHERE title = 'Quiet one'").fetchone())
     kinds = [r["kind"] for r in conn.execute(
         "SELECT * FROM channel WHERE event_id = ?", (ev["id"],))]
-    assert kinds == ["manual"]
+    assert kinds == ["eventbrite"]
 
 
 # ------------------------------------------------ publishing twice, and what
@@ -1078,3 +1095,818 @@ def test_an_event_with_no_end_still_gets_a_date_ticket_tailor_accepts():
         {"title": "T", "starts_at": "2026-09-17T19:00", "ends_at": None})
     assert payload == {"start_date": "2026-09-17", "end_date": "2026-09-17",
                        "start_time": "19:00:00"}
+
+
+# ------------------------------------------- saving a channel, and the fields
+#                                             that form didn't happen to draw
+
+def _channel(conn, cid, kind, **cols):
+    """A channel with whatever columns the test cares about."""
+    cols = {"allocation": None, "policy": "waitlist", "url": "",
+            "state": "live", "show_on_list": 1, **cols}
+    conn.execute(
+        f"""INSERT INTO channel (id, event_id, kind, label, created_at, updated_at,
+            {', '.join(cols)}) VALUES (?,'E',?,?,?,?,{','.join('?' * len(cols))})""",
+        (cid, kind, kind, db.now(), db.now(), *cols.values()))
+    conn.commit()
+
+
+def test_saving_a_channel_in_pool_mode_keeps_its_share(conn, monkeypatch):
+    """The share box is only drawn in allocated mode.
+
+    Switching to pool to compare the two and pressing Save used to wipe every
+    allocation, so switching back found them all gone.
+    """
+    _channel(conn, "CA", "luma", allocation=25)
+    conn.execute("UPDATE event SET capacity_mode = 'pool' WHERE id = 'E'")
+    conn.commit()
+
+    _client(conn, monkeypatch).post(
+        "/channels/CA",
+        data={"url": "", "policy": "waitlist", "show_on_list_sent": "1",
+              "show_on_list": "1"}, follow_redirects=False)
+
+    assert conn.execute(
+        "SELECT allocation FROM channel WHERE id = 'CA'").fetchone()["allocation"] == 25
+
+
+def test_saving_a_channel_that_cannot_close_keeps_leave_open(conn, monkeypatch):
+    """The when-full box is only drawn where the platform can honour it.
+
+    atmo.rsvp can't close, so the control is absent — and a channel the
+    organiser deliberately left open used to be put back on the waiting list
+    by any other edit to the same row.
+    """
+    _channel(conn, "CB", "atproto", policy="open")
+
+    _client(conn, monkeypatch).post(
+        "/channels/CB", data={"url": "https://atmo.rsvp/x", "show_on_list_sent": "1",
+                              "show_on_list": "1"}, follow_redirects=False)
+
+    assert conn.execute(
+        "SELECT policy FROM channel WHERE id = 'CB'").fetchone()["policy"] == "open"
+
+
+def test_unticking_show_on_the_public_link_still_takes_it_off(conn, monkeypatch):
+    """Absent means unchanged — except for the checkbox, which says so itself."""
+    _channel(conn, "CC", "manual", show_on_list=1, allocation=12)
+    client = _client(conn, monkeypatch)
+
+    client.post("/channels/CC", data={"show_on_list_sent": "1"}, follow_redirects=False)
+    row = conn.execute("SELECT * FROM channel WHERE id = 'CC'").fetchone()
+    assert row["show_on_list"] == 0
+    assert row["allocation"] == 12          # and nothing else went with it
+
+    client.post("/channels/CC", data={"show_on_list_sent": "1", "show_on_list": "1"},
+                follow_redirects=False)
+    assert conn.execute(
+        "SELECT show_on_list FROM channel WHERE id = 'CC'").fetchone()["show_on_list"] == 1
+
+
+def test_pasting_an_address_into_a_manual_channel_makes_it_live(conn, monkeypatch):
+    """A typed-in address has nothing left to do to it, so it is already up."""
+    _channel(conn, "CD", "manual", state="idle")
+
+    _client(conn, monkeypatch).post(
+        "/channels/CD", data={"url": "https://example.org/meeting",
+                              "show_on_list_sent": "1", "show_on_list": "1"},
+        follow_redirects=False)
+
+    row = conn.execute("SELECT * FROM channel WHERE id = 'CD'").fetchone()
+    assert (row["url"], row["state"]) == ("https://example.org/meeting", "live")
+
+
+# ------------------------------------------------- numbers typed into a form
+
+@pytest.mark.parametrize("field,value,says", [
+    ("capacity", "twenty", "whole number"),
+    ("capacity", "-5", "less than 0"),
+    ("oversell_pct", "-50", "less than 0"),
+    ("oversell_pct", "500", "more than 100"),
+    ("oversell_pct", "a lot", "whole number"),
+])
+def test_a_number_that_is_not_one_is_said_out_loud(conn, monkeypatch, field, value, says):
+    """`int()` on it is a 500 and a composed form the organiser types again.
+
+    A negative margin is the one that matters most: `oversell_pct` is
+    documented never to touch the number the room actually holds, and a
+    negative one silently shrank it.
+    """
+    r = _client(conn, monkeypatch).post(
+        "/events", data={"title": "T", "starts_at": "2026-10-01T19:00", field: value},
+        follow_redirects=False)
+
+    assert r.status_code == 400
+    assert says in r.json()["detail"]
+    assert conn.execute(
+        "SELECT COUNT(*) AS n FROM event WHERE title = 'T'").fetchone()["n"] == 0
+
+
+def test_a_blank_number_still_means_no_limit(conn, monkeypatch):
+    """Uncapped is a real answer, and the commonest one — listing only."""
+    _client(conn, monkeypatch).post(
+        "/events", data={"title": "Uncapped", "starts_at": "2026-10-01T19:00",
+                         "capacity": "", "oversell_pct": "0"}, follow_redirects=False)
+
+    ev = conn.execute("SELECT * FROM event WHERE title = 'Uncapped'").fetchone()
+    assert ev["capacity"] is None
+    assert cap.read(conn, ev["id"]).uncapped
+
+
+@pytest.mark.parametrize("data", [
+    {"capacity_mode": "nonsense"},
+    {"kinds": ["manual"], "oversell_pct": "-1"},
+])
+def test_a_value_the_database_would_reject_is_caught_first(conn, monkeypatch, data):
+    """The CHECK constraint is the backstop, not the error message."""
+    r = _client(conn, monkeypatch).post(
+        "/events", data={"title": "T", "starts_at": "2026-10-01T19:00", **data},
+        follow_redirects=False)
+    assert r.status_code == 400
+
+
+def test_adding_a_platform_checks_the_policy_and_the_platform(conn, monkeypatch):
+    client = _client(conn, monkeypatch)
+    assert client.post("/events/E/channels",
+                       data={"kind": "manual", "policy": "sometimes"},
+                       follow_redirects=False).status_code == 400
+    assert client.post("/events/E/channels", data={"kind": "myspace"},
+                       follow_redirects=False).status_code == 400
+    assert conn.execute("SELECT COUNT(*) AS n FROM channel WHERE event_id = 'E'"
+                        ).fetchone()["n"] == 3          # the three from the fixture
+
+
+# --------------------------------------------- the clock, and the one way to
+#                                               get it wrong that nobody sees
+
+def test_a_time_that_cannot_be_placed_in_its_zone_refuses(conn):
+    """It used to come back unconverted, which is an hour out and reported done.
+
+    The reliable way to produce it is a build with no timezone database — which
+    is exactly what a packaged app on Windows is — so the failure has to be
+    loud. A refused publish is recoverable; a printed poster is not.
+    """
+    from turnout.adapters.base import TimeError, utc_iso, zoned_iso
+
+    assert utc_iso("2026-09-17T19:00", "Europe/London") == "2026-09-17T18:00:00Z"
+    for bad in ("Not/AZone", ""):
+        with pytest.raises(TimeError):
+            utc_iso("2026-09-17T19:00", bad)
+        with pytest.raises(TimeError):
+            zoned_iso("2026-09-17T19:00", bad)
+    with pytest.raises(TimeError):
+        utc_iso("not a date", "Europe/London")
+
+
+def test_the_timezone_has_one_spelling(conn):
+    """A NOT NULL DEFAULT column will happily hold an empty string."""
+    from turnout.adapters.base import event_timezone
+
+    assert event_timezone({"timezone": "Europe/Berlin"}) == "Europe/Berlin"
+    for blank in ({}, {"timezone": ""}, {"timezone": None}, {"timezone": "  "}):
+        assert event_timezone(blank) == "Europe/London"
+
+
+def test_the_timezone_is_asked_for_and_pushed_like_any_other_change(conn, monkeypatch):
+    """Every platform is told an instant, so the zone is part of the event."""
+    client = _client(conn, monkeypatch)
+    assert 'name="timezone"' in client.get("/").text
+
+    client.post("/events", data={"title": "Berlin meeting", "timezone": "Europe/Berlin",
+                                 "starts_at": "2026-10-01T19:00"}, follow_redirects=False)
+    ev = dict(conn.execute(
+        "SELECT * FROM event WHERE title = 'Berlin meeting'").fetchone())
+    assert ev["timezone"] == "Europe/Berlin"
+
+    # and a change to it is drift, like a change to the time itself
+    assert "timezone" in service.PUSHABLE
+    ev["published"] = service.snapshot({**ev, "timezone": "Europe/London"})
+    assert "timezone" in service.drift(ev)
+
+
+def test_a_timezone_this_build_does_not_know_is_refused(conn, monkeypatch):
+    r = _client(conn, monkeypatch).post(
+        "/events", data={"title": "T", "starts_at": "2026-10-01T19:00",
+                         "timezone": "Mars/Olympus_Mons"}, follow_redirects=False)
+    assert r.status_code == 400
+
+
+def test_the_calendar_file_is_one_a_calendar_will_accept(conn, monkeypatch):
+    """It used to emit a 13-character floating DTSTART and no DTSTAMP.
+
+    `datetime-local` submits no seconds, so the commonest case produced
+    `DTSTART:20261005T1900` — two characters short of the format — read as the
+    reader's own local time rather than the event's.
+    """
+    client = _client(conn, monkeypatch)
+    client.post("/events", data={"title": "Hall, Main St", "venue": "Hall, Main Street",
+                                 "starts_at": "2026-10-05T19:00",
+                                 "timezone": "Europe/Berlin"}, follow_redirects=False)
+    slug = conn.execute(
+        "SELECT slug FROM event WHERE title = 'Hall, Main St'").fetchone()["slug"]
+    body = client.get(f"/l/{slug}.ics").text
+
+    start = next(l for l in body.splitlines() if l.startswith("DTSTART:"))
+    assert start == "DTSTART:20261005T170000Z"        # 19:00 Berlin, as an instant
+    assert len(start.removeprefix("DTSTART:")) == 16  # 15 digits + the Z
+    assert any(l.startswith("DTSTAMP:") for l in body.splitlines())
+    # a comma is a value separator in ICS, so it has to arrive escaped
+    assert r"LOCATION:Hall\, Main Street" in body
+    assert "\r\n" in body
+
+
+def test_a_newline_in_a_title_cannot_inject_calendar_properties(conn, monkeypatch):
+    client = _client(conn, monkeypatch)
+    client.post("/events", data={"title": "Meeting\nX-EVIL:1",
+                                 "starts_at": "2026-10-05T19:00"},
+                follow_redirects=False)
+    slug = conn.execute("SELECT slug FROM event WHERE title LIKE 'Meeting%'"
+                        ).fetchone()["slug"]
+    body = client.get(f"/l/{slug}.ics").text
+    assert "X-EVIL" not in [l.split(":")[0] for l in body.splitlines()]
+    assert r"SUMMARY:Meeting\nX-EVIL:1" in body
+
+
+# ------------------------------------------ taking a limit off, which reached
+#                                            nothing and was called done
+
+def _uncapped_event():
+    return {"title": "T", "starts_at": "2026-09-17T19:00", "ends_at": None,
+            "timezone": "Europe/London", "capacity": None}
+
+
+def test_no_cap_is_told_apart_from_a_channel_that_cannot_hold_one(conn):
+    from turnout.adapters.base import wants_no_cap
+
+    assert wants_no_cap(_uncapped_event(), None)
+    assert not wants_no_cap({**_uncapped_event(), "capacity": 100}, 100)
+    # a channel that can't enforce a cap is also told None, and that is not
+    # the organiser removing the limit
+    assert not wants_no_cap({**_uncapped_event(), "capacity": 100}, None)
+
+
+def test_luma_is_told_explicitly_that_the_ceiling_is_gone():
+    """Luma holds a number, so clearing it means sending null, not nothing."""
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content) if request.content else {})
+        return httpx.Response(200, json={"id": "e1", "event": {"url": "https://lu.ma/x"}})
+
+    res = LumaAdapter({"secret": "k"}, client=_luma(handler)).update(
+        _uncapped_event(), {"external_id": "e1", "policy": "waitlist"}, None,
+        ["capacity"])
+    assert res.ok and not res.manual
+    assert "max_capacity" in bodies[0] and bodies[0]["max_capacity"] is None
+
+
+def test_eventbrite_says_the_limit_is_still_there_rather_than_done():
+    """Nothing here can send "no limit": the field holds a number."""
+    client = httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"id": "ev1"})),
+        base_url="https://www.eventbriteapi.com/v3")
+    res = EventbriteAdapter({"secret": "t"}, client=client).update(
+        _uncapped_event(),
+        {"external_id": "ev1", "config": json.dumps({"ticket_class_id": "tc1"})},
+        None, ["capacity"])
+    assert res.ok and res.manual          # a job for a human, not a failure
+    assert "still set on Eventbrite" in res.message
+
+
+def test_ticket_tailor_says_the_limit_is_still_there_rather_than_done():
+    res = TicketTailorAdapter({"secret": "k"}, client=_tt(
+        lambda r: httpx.Response(200, json={"data": {"id": "es_1"}}))).update(
+        _uncapped_event(), {"external_id": "es_1", "policy": "waitlist"}, None,
+        ["capacity"])
+    assert res.ok and res.manual
+    assert "still set on Ticket Tailor" in res.message
+
+
+# ------------------------------------- is that listing still there? asked of
+#                                       every platform that claims it can say
+
+def test_every_platform_claiming_live_can_actually_answer_for_itself(conn):
+    """`live` in the matrix means "ask it whether the listing is still there".
+
+    Luma declared yes and had no method, so `recheck_listings` skipped it and a
+    deleted Luma event kept its address on the public page forever.
+    """
+    from turnout.adapters import IMPLEMENTED, capability, get
+
+    for kind in IMPLEMENTED:
+        if capability(kind, "live") == "yes":
+            assert hasattr(get(kind, {"secret": "k"}), "remote_state"), kind
+
+
+def test_luma_notices_an_event_deleted_there():
+    state = LumaAdapter({"secret": "k"}, client=_luma(
+        lambda r: httpx.Response(404, json={"message": "not found"}))
+    ).remote_state({"external_id": "e1"})
+    assert state["state"] == "gone"
+
+
+@pytest.mark.parametrize("status,expected", [
+    ("cancelled", "gone"), ("canceled", "gone"), ("archived", "gone"),
+    ("published", "live"), ("sales_closed", "live"), ("draft", "draft"),
+])
+def test_ticket_tailor_notices_a_series_called_off(status, expected):
+    """Everything non-draft used to read as live, so only a 404 was ever seen."""
+    state = TicketTailorAdapter({"secret": "k"}, client=_tt(
+        lambda r: httpx.Response(200, json={"data": {"id": "es_1", "status": status,
+                                                     "url": "u"}}))
+    ).remote_state({"external_id": "es_1"})
+    assert state["state"] == expected
+
+
+def test_a_server_error_mentioning_404_is_not_read_as_a_deleted_listing():
+    """It cleared the address, and the next Publish made a second listing."""
+    from turnout.adapters.base import HttpError
+
+    for adapter in (
+        TicketTailorAdapter({"secret": "k"}, client=_tt(
+            lambda r: httpx.Response(500, json={"message": "upstream said 404"}))),
+        EventbriteAdapter({"secret": "t"}, client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(500, json={"error": "404 somewhere"})),
+            base_url="https://www.eventbriteapi.com/v3")),
+    ):
+        with pytest.raises(HttpError) as caught:
+            adapter.remote_state({"external_id": "x1"})
+        assert caught.value.status_code == 500
+
+
+# -------------------------------------------------- what a message may carry
+
+@pytest.mark.parametrize("build", [
+    lambda c: EventbriteAdapter({"secret": "supersecret123"}, client=c),
+    lambda c: LumaAdapter({"secret": "supersecret123"}, client=c),
+    lambda c: TicketTailorAdapter({"secret": "supersecret123"}, client=c),
+    lambda c: ActionNetworkAdapter({"secret": "supersecret123"}, client=c),
+])
+def test_no_adapter_puts_the_key_in_a_message(build):
+    """Messages go into the event log and onto the screen.
+
+    Only Action Network used to redact; a platform that echoes the key back
+    put it in a log the group might paste into a support email.
+    """
+    client = httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(401, json={"error": "key invalid: supersecret123"})),
+        base_url="https://example.invalid")
+    with pytest.raises(Exception) as caught:
+        build(client)._call("GET", "/whatever")
+    assert "supersecret123" not in str(caught.value)
+    assert "…" in str(caught.value)
+
+
+# ------------------------------------- a name that arrived blank, filled in
+
+def test_a_name_that_could_not_be_read_is_filled_in_on_the_next_fetch(conn, monkeypatch):
+    """One transient failure used to leave an RSVP permanently nameless.
+
+    The empty answer was cached, and later syncs only ever touched `status` —
+    so the name and email address were never backfilled, in the one adapter
+    whose entire purpose is reading names and email addresses back.
+    """
+    conn.execute("DELETE FROM channel WHERE id != 'C1'")
+    conn.execute("UPDATE channel SET kind='actionnetwork', external_id='an-ev' "
+                 "WHERE id='C1'")
+    conn.execute(
+        "INSERT INTO credential (id, kind, label, secret, config, created_at) "
+        "VALUES ('KA','actionnetwork','AN','tok','{}',?)", (db.now(),))
+    conn.commit()
+
+    attendances = {"total_pages": 1, "_embedded": {"osdi:attendances": [
+        {"identifiers": ["action_network:att-1"], "status": "accepted",
+         "action_network:person_id": "p-1"}]}}
+    person_calls = []
+
+    def handler(request):
+        if request.url.path.endswith("/attendances"):
+            return httpx.Response(200, json=attendances)
+        person_calls.append(1)
+        if len(person_calls) == 1:
+            return httpx.Response(500, json={"error": "upstream wobble"})
+        return httpx.Response(200, json={
+            "given_name": "Priya", "family_name": "Raman",
+            "email_addresses": [{"primary": True, "address": "p.raman@example.org"}]})
+
+    monkeypatch.setattr(service, "adapter_for", lambda c, ch: ActionNetworkAdapter(
+        {"secret": "tok"}, client=_an(handler)))
+
+    service.sync_signups(conn, "E")
+    row = conn.execute("SELECT name, email FROM signup").fetchone()
+    assert (row["name"], row["email"]) == ("", None)
+    assert "couldn't be read" in conn.execute(
+        "SELECT message FROM log ORDER BY id DESC LIMIT 1").fetchone()["message"]
+
+    service.sync_signups(conn, "E")
+    row = conn.execute("SELECT name, email FROM signup").fetchone()
+    assert (row["name"], row["email"]) == ("Priya Raman", "p.raman@example.org")
+    assert conn.execute("SELECT COUNT(*) AS n FROM signup").fetchone()["n"] == 1
+
+
+def test_a_platform_is_never_allowed_to_blank_a_name_we_already_have(conn, monkeypatch):
+    """Backfill is blank-to-filled only. `email` is the key the merge turns on."""
+    add(conn, "C1", "a-1", "Priya Raman", "p.raman@example.org")
+    conn.execute("UPDATE channel SET kind='actionnetwork', external_id='an-ev' "
+                 "WHERE id='C1'")
+    conn.execute("DELETE FROM channel WHERE id != 'C1'")
+    conn.execute(
+        "INSERT INTO credential (id, kind, label, secret, config, created_at) "
+        "VALUES ('KB','actionnetwork','AN','tok','{}',?)", (db.now(),))
+    conn.commit()
+
+    def handler(request):
+        if request.url.path.endswith("/attendances"):
+            return httpx.Response(200, json={"total_pages": 1, "_embedded": {
+                "osdi:attendances": [{"identifiers": ["action_network:a-1"],
+                                      "status": "accepted"}]}})
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(service, "adapter_for", lambda c, ch: ActionNetworkAdapter(
+        {"secret": "tok"}, client=_an(handler)))
+    service.sync_signups(conn, "E")
+
+    row = conn.execute("SELECT name, email FROM signup").fetchone()
+    assert (row["name"], row["email"]) == ("Priya Raman", "p.raman@example.org")
+
+
+def test_a_list_too_long_to_read_says_so_instead_of_no_change(conn, monkeypatch):
+    """A sold-out event losing everybody past the page cap, quietly."""
+    conn.execute("DELETE FROM channel WHERE id != 'C1'")
+    conn.execute("UPDATE channel SET kind='actionnetwork', external_id='an-ev' "
+                 "WHERE id='C1'")
+    conn.execute(
+        "INSERT INTO credential (id, kind, label, secret, config, created_at) "
+        "VALUES ('KC','actionnetwork','AN','tok','{}',?)", (db.now(),))
+    conn.commit()
+
+    page = {"total_pages": 999, "_embedded": {"osdi:attendances": [
+        {"identifiers": [f"action_network:a{i}"], "status": "accepted"}
+        for i in range(25)]}}
+
+    def handler(request):
+        if request.url.path.endswith("/attendances"):
+            return httpx.Response(200, json=page)
+        return httpx.Response(200, json={"given_name": "A", "family_name": "B"})
+
+    monkeypatch.setattr(service, "adapter_for", lambda c, ch: ActionNetworkAdapter(
+        {"secret": "tok"}, client=_an(handler)))
+    reports = service.sync_signups(conn, "E")
+
+    an = next(r for r in reports if r.kind == "actionnetwork")
+    assert an.result.manual          # a job for a human, not a silent success
+    assert "there are more" in an.result.message
+
+
+def test_a_mid_pagination_failure_keeps_the_pages_already_read():
+    """Discarding 1900 attendees because the twentieth call timed out loses people."""
+    pages = {"n": 0}
+
+    def handler(request):
+        pages["n"] += 1
+        if pages["n"] > 1:
+            return httpx.Response(503, json={"message": "busy"})
+        return httpx.Response(200, json={
+            "attendees": [{"id": str(i), "profile": {"name": f"P{i}"},
+                           "status": "attending"} for i in range(100)],
+            "pagination": {"has_more_items": True, "continuation": "c2"}})
+
+    adapter = EventbriteAdapter({"secret": "t"}, client=httpx.Client(
+        transport=httpx.MockTransport(handler),
+        base_url="https://www.eventbriteapi.com/v3"))
+    got = adapter.fetch_signups({}, {"external_id": "ev1"})
+    assert len(got) == 100
+    assert "stopped early" in adapter.incomplete
+
+
+# -------------------------------------- promises the matrix was making alone
+
+def test_eventbrite_no_longer_claims_a_waiting_list_it_never_sets_up(conn):
+    """list.html renders "waiting list" for anything but 'no'."""
+    from turnout.adapters import capability
+    import turnout.adapters.eventbrite as eb_module
+    import inspect
+
+    assert capability("eventbrite", "waitlist") == "no"
+    assert "waitlist" not in inspect.getsource(eb_module).lower().replace(
+        "waitlist\": no", "")
+
+
+def test_a_platform_that_is_not_built_is_never_told_to_add_access(conn):
+    """atproto and meetup were in NEEDS_ACCESS but have no adapter and no form.
+
+    `needs_access` short-circuits publish before the manual fallback, so the
+    channel was told forever to add access under a screen that offers none.
+    """
+    from turnout.adapters import IMPLEMENTED, NEEDS_ACCESS
+
+    assert NEEDS_ACCESS <= IMPLEMENTED
+    for kind in ("atproto", "meetup"):
+        assert not service.needs_access(conn, {"kind": kind, "credential_id": None})
+
+    reports = service.publish(conn, "E")
+    atproto = next(r for r in reports if r.kind == "atproto")
+    assert "add it under Access" not in atproto.result.message
+
+
+def test_calling_it_off_is_shown_in_the_matrix_it_was_declared_in(conn):
+    """`cancel` was declared for all eight platforms and read by nothing."""
+    # rows are (label, value, word) — the label is what the organiser reads
+    rows = service.capability_rows("luma")
+    assert ("Call it off", "manual", "by hand") in rows
+    assert ("Call it off", "yes", "yes") in service.capability_rows("tickettailor")
+
+
+def test_the_facebook_composer_reaches_a_page(conn, monkeypatch):
+    """NOTES promises Turnout "prepares the text and hands you the composer".
+
+    It did build the address — onto `Result.data`, which `_apply` filters
+    against ADAPTER_CONFIG, so it was dropped every time and never rendered.
+    """
+    conn.execute(
+        """INSERT INTO channel (id, event_id, kind, label, state, created_at,
+           updated_at) VALUES ('CF','E','facebook','Facebook','idle',?,?)""",
+        (db.now(), db.now()))
+    conn.commit()
+
+    links = service.compose_links(conn, service.get_event(conn, "E"))
+    assert "facebook.com/events/create" in links["CF"]
+
+    page = _client(conn, monkeypatch).get("/events/E?tab=channels").text
+    assert "composer" in page
+
+
+def test_an_adapter_whose_init_raises_is_not_handed_back_without_its_key():
+    """`except TypeError` caught a TypeError raised *inside* __init__ too.
+
+    The result was an adapter with no credential at all, making unauthenticated
+    calls and reporting a confusing 401 instead of the real fault.
+    """
+    from turnout.adapters import base
+
+    class Broken:
+        kind = "broken-for-test"
+
+        def __init__(self, credential=None):
+            raise TypeError("something inside went wrong")
+
+    base.register(Broken)
+    try:
+        with pytest.raises(TypeError):
+            base.get("broken-for-test", {"secret": "k"})
+    finally:
+        base._REGISTRY.pop("broken-for-test", None)
+
+
+def test_every_http_adapter_gives_its_connection_pool_back():
+    """One adapter is built per channel per request; each leaked a pool."""
+    from turnout.adapters import IMPLEMENTED, get
+
+    for kind in IMPLEMENTED:
+        adapter = get(kind, {"secret": "k"})
+        if hasattr(adapter, "client"):
+            assert hasattr(adapter, "close"), kind
+            adapter.client                      # force the pool open
+            adapter.close()
+            assert adapter._client is None, kind
+
+
+# ------------------------------------------- signing in, and the hostile page
+#                                             driving the organiser's browser
+
+def test_the_organiser_token_can_actually_be_signed_in_with(conn, monkeypatch):
+    """It was settable and then unusable.
+
+    Nothing in the app ever wrote the cookie `require_organiser` reads, so the
+    only ways in were a Bearer header or hand-editing cookies in developer
+    tools. A token nobody can use is a token nobody sets.
+    """
+    from turnout import main
+
+    monkeypatch.setattr(main, "TOKEN", "s3cret")
+    client = _client(conn, monkeypatch)
+
+    # a browser is sent to the form, and told where it was going
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/app/enter?next=/"
+    assert client.get("/app/enter").status_code == 200
+
+    assert client.post("/app/enter", data={"token": "wrong"},
+                       follow_redirects=False).status_code == 401
+
+    r = client.post("/app/enter", data={"token": "s3cret", "next": "/"},
+                    follow_redirects=False)
+    assert r.status_code == 303
+    cookie = r.headers["set-cookie"]
+    assert "HttpOnly" in cookie            # no script needs it
+    assert "SameSite=strict" in cookie     # never sent on another site's request
+    assert client.get("/").status_code == 200
+
+    client.post("/app/leave", headers={"origin": f"http://127.0.0.1:{main.PORT}"},
+                follow_redirects=False)
+    assert client.get("/", follow_redirects=False).status_code == 303
+
+
+def test_a_token_route_answers_a_script_plainly_rather_than_redirecting(conn, monkeypatch):
+    from turnout import main
+
+    monkeypatch.setattr(main, "TOKEN", "s3cret")
+    r = _client(conn, monkeypatch).post(
+        "/events", data={"title": "T", "starts_at": "2026-10-01T19:00"},
+        follow_redirects=False)
+    assert r.status_code == 401
+
+
+def test_the_public_page_never_asks_for_the_token(conn, monkeypatch):
+    """It is the address printed on a leaflet."""
+    from turnout import main
+
+    monkeypatch.setattr(main, "TOKEN", "s3cret")
+    client = _client(conn, monkeypatch)
+    slug = conn.execute("SELECT slug FROM event WHERE id = 'E'").fetchone()["slug"]
+    for path in (f"/l/{slug}", f"/l/{slug}.ics", f"/l/{slug}/qr.svg", "/healthz"):
+        assert client.get(path).status_code == 200, path
+
+
+@pytest.mark.parametrize("headers,why", [
+    ({"origin": "https://evil.example.com"}, "a hostile page"),
+    ({"sec-fetch-site": "cross-site"}, "a browser saying so itself"),
+    ({"origin": "null"}, "a form posted from a file:// page"),
+])
+def test_another_site_cannot_delete_every_signup(conn, monkeypatch, headers, why):
+    """The attack this guard exists for.
+
+    `/events/{id}/purge` deletes every sign-up Turnout holds, and the forms are
+    authenticated with a cookie — so any page the organiser had open could fire
+    it, from %s.
+    """
+    add(conn, "C1", "1", "Priya Raman", "p.raman@example.org")
+    r = _client(conn, monkeypatch).post(
+        "/events/E/purge", data={"confirm": "DELETE"}, headers=headers,
+        follow_redirects=False)
+
+    assert r.status_code == 403
+    assert conn.execute("SELECT COUNT(*) AS n FROM signup").fetchone()["n"] == 1
+
+
+def test_the_organisers_own_form_still_posts(conn, monkeypatch):
+    from turnout import main
+
+    add(conn, "C1", "1", "Priya Raman", "p.raman@example.org")
+    r = _client(conn, monkeypatch).post(
+        "/events/E/purge", data={"confirm": "DELETE"},
+        headers={"origin": f"http://127.0.0.1:{main.PORT}"}, follow_redirects=False)
+
+    assert r.status_code == 303
+    assert conn.execute("SELECT COUNT(*) AS n FROM signup").fetchone()["n"] == 0
+
+
+def test_a_name_that_is_not_ours_is_refused_before_anything_else(conn, monkeypatch):
+    """DNS rebinding, on the real app rather than a throwaway one."""
+    client = _client(conn, monkeypatch)
+    assert client.get("/", headers={"host": "evil.example.com:8100"}).status_code == 400
+    slug = conn.execute("SELECT slug FROM event WHERE id = 'E'").fetchone()["slug"]
+    assert client.get(f"/l/{slug}",
+                      headers={"host": "evil.example.com:8100"}).status_code == 400
+
+
+# --------------------------------- which platforms this installation offers
+
+def test_a_fresh_installation_offers_the_five_that_were_asked_for(conn):
+    """A group that uses one platform shouldn't read past seven others."""
+    from turnout import settings
+
+    assert settings.enabled_kinds(conn) == [
+        "eventbrite", "luma", "tickettailor", "actionnetwork", "meetup"]
+    for hidden in ("manual", "atproto", "facebook"):
+        assert not settings.is_enabled(conn, hidden)
+
+
+def test_turning_everything_off_is_a_real_answer_not_an_unset_one(conn):
+    """An empty list must not be mistaken for "never configured" and reset."""
+    from turnout import settings
+
+    settings.set_enabled_kinds(conn, [])
+    assert settings.enabled_kinds(conn) == []
+    settings.set_enabled_kinds(conn, ["luma"])
+    assert settings.enabled_kinds(conn) == ["luma"]
+
+
+def test_the_settings_screen_toggles_them(conn, monkeypatch):
+    from turnout import settings
+
+    client = _client(conn, monkeypatch)
+    assert client.get("/settings").status_code == 200
+
+    client.post("/settings", data={"platforms": ["manual", "eventbrite"]},
+                headers={"origin": "http://127.0.0.1:8100"}, follow_redirects=False)
+    assert settings.enabled_kinds(conn) == ["eventbrite", "manual"]
+
+    page = client.get("/").text
+    assert 'name="kinds" value="manual"' in page
+    assert 'name="kinds" value="luma"' not in page
+
+
+def test_an_unknown_platform_cannot_be_switched_on(conn, monkeypatch):
+    from turnout import settings
+
+    _client(conn, monkeypatch).post(
+        "/settings", data={"platforms": ["luma", "myspace"]},
+        headers={"origin": "http://127.0.0.1:8100"}, follow_redirects=False)
+    assert settings.enabled_kinds(conn) == ["luma"]
+
+
+def test_a_platform_that_is_off_cannot_be_added_to_an_event(conn, monkeypatch):
+    """Hidden has to mean unavailable, or hiding it was decoration."""
+    client = _client(conn, monkeypatch)
+    r = client.post("/events/E/channels", data={"kind": "facebook"},
+                    headers={"origin": "http://127.0.0.1:8100"},
+                    follow_redirects=False)
+    assert r.status_code == 400
+    assert "Settings" in r.json()["detail"]
+
+
+def test_ticking_a_platform_that_is_off_creates_nothing(conn, monkeypatch):
+    """The create form posts a list of names; it is not the authority on them."""
+    _client(conn, monkeypatch).post(
+        "/events", data={"title": "Sneaky", "starts_at": "2026-10-02T19:00",
+                         "kinds": ["facebook", "luma"]},
+        headers={"origin": "http://127.0.0.1:8100"}, follow_redirects=False)
+
+    ev = conn.execute("SELECT id FROM event WHERE title = 'Sneaky'").fetchone()
+    kinds = [r["kind"] for r in conn.execute(
+        "SELECT kind FROM channel WHERE event_id = ?", (ev["id"],))]
+    assert kinds == ["luma"]
+
+
+# ------------------- and what switching one off must never do to a live event
+
+def test_switching_a_platform_off_leaves_its_existing_channels_alone(conn):
+    """A listing with a poster pointing at it is not a settings decision.
+
+    The fixture has a channel on atproto. Switching atproto off must not touch
+    its address, its sign-ups, or its place on the public page.
+    """
+    from turnout import settings
+
+    add(conn, "C3", "1", "Sohail Ahmed", "s.ahmed@example.org")
+    conn.execute("UPDATE channel SET url = 'https://atmo.rsvp/x' WHERE id = 'C3'")
+    conn.commit()
+
+    settings.set_enabled_kinds(conn, ["eventbrite"])
+
+    row = conn.execute("SELECT * FROM channel WHERE id = 'C3'").fetchone()
+    assert row["url"] == "https://atmo.rsvp/x" and row["state"] == "live"
+    assert conn.execute("SELECT COUNT(*) AS n FROM signup WHERE channel_id='C3'"
+                        ).fetchone()["n"] == 1
+
+
+def test_a_channel_on_a_switched_off_platform_still_shows_on_the_public_page(conn, monkeypatch):
+    from turnout import settings
+
+    conn.execute("UPDATE channel SET url = 'https://atmo.rsvp/x' WHERE id = 'C3'")
+    conn.commit()
+    settings.set_enabled_kinds(conn, ["eventbrite"])
+
+    slug = conn.execute("SELECT slug FROM event WHERE id = 'E'").fetchone()["slug"]
+    assert "https://atmo.rsvp/x" in _client(conn, monkeypatch).get(f"/l/{slug}").text
+
+
+def test_the_home_screen_still_admits_to_a_switched_off_platform_in_use(conn, monkeypatch):
+    """Understating what is live is worse than a longer list."""
+    from turnout import settings
+
+    settings.set_enabled_kinds(conn, ["eventbrite"])
+    options = {o["kind"]: o for o in service.publishing_options(conn)}
+
+    assert options["atproto"]["off"] and options["atproto"]["channels"] == 1
+    assert options["atproto"]["tag"] == "switched off"
+    assert not options["eventbrite"]["off"]
+    # ...but offers no way to make another one
+    page = _client(conn, monkeypatch).get("/").text
+    assert 'name="kinds" value="atproto"' not in page
+    assert 'name="url_atproto"' not in page
+
+
+def test_a_platform_off_but_already_on_this_event_can_still_be_re_added(conn):
+    """So a channel removed by accident is not unrecoverable."""
+    from turnout import settings
+
+    settings.set_enabled_kinds(conn, ["luma"])
+    # the fixture's event has eventbrite, meetup and atproto channels
+    assert "atproto" in service.selectable_kinds(conn, "E")
+    assert "atproto" not in service.selectable_kinds(conn)
+    assert "facebook" not in service.selectable_kinds(conn, "E")
+
+
+def test_the_event_page_offers_only_what_may_be_added(conn, monkeypatch):
+    from turnout import settings
+
+    settings.set_enabled_kinds(conn, ["luma"])
+    page = _client(conn, monkeypatch).get("/events/E?tab=channels").text
+    select = page.split('<select name="kind">')[1].split("</select>")[0]
+
+    assert 'value="luma"' in select
+    assert 'value="atproto"' in select        # already on this event
+    assert 'value="facebook"' not in select

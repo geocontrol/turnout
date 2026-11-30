@@ -68,8 +68,9 @@ class FacebookAdapter(ManualAdapter):
     def publish(self, event: dict, channel: dict, quantity: int | None) -> Result:
         if channel.get("url"):
             return Result.done("link recorded", url=channel["url"])
+        # The composer address is offered on the event page rather than carried
+        # back here: `Result.data` is filtered to the ids an adapter may keep on
+        # its channel, so anything else put in it is silently dropped.
         return Result.needs_you(
-            "Facebook can't be posted to automatically — copy is ready",
-            data={"compose_url": self.compose_url(event),
-                  "text": f"{event['title']}\n\n{event.get('body', '')}"},
-        )
+            "Facebook can't be posted to automatically — use the "
+            "'Open Facebook's composer' link, then paste the address back in")

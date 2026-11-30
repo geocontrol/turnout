@@ -178,6 +178,13 @@
         {% endfor %}
       </div>
 
+      {% if compose.get(ch.id) and not ch.url %}
+        {# Facebook withdrew event creation from its API, so the best Turnout can
+           do is hand over the composer with the words already in it. #}
+        <p style="margin:9px 0 0"><a href="{{ compose[ch.id] }}" target="_blank"
+          rel="noopener noreferrer">Open {{ NAMES[ch.kind] }}'s composer with your text</a>
+          — then paste the address back in below.</p>
+      {% endif %}
       <form method="post" action="/channels/{{ ch.id }}" style="margin-top:11px">
         <label class="f"><span>Address</span><input name="url" value="{{ ch.url }}"
           placeholder="https://..."></label>
@@ -206,6 +213,9 @@
         {% elif mine %}
           <input type="hidden" name="credential_id" value="{{ ch.credential_id or '' }}">
         {% endif %}
+        {# The marker travels whether the box is ticked or not, so the handler can
+           tell "unticked" from "this form never asked". #}
+        <input type="hidden" name="show_on_list_sent" value="1">
         <label style="font-size:.85rem;display:flex;gap:7px;align-items:center;margin-bottom:10px">
           <input type="checkbox" name="show_on_list" value="1" style="width:auto"
             {{ 'checked' if ch.show_on_list }}> Show on the public link
@@ -225,7 +235,9 @@
       <div class="row">
         <label class="f"><span>Which one</span>
           <select name="kind">
-            {% for k in KINDS %}
+            {# Only what this installation offers, plus anything already on this
+               event, so a channel removed by accident can be put back. #}
+            {% for k in selectable %}
             <option value="{{ k }}">{{ NAMES[k] }}{% if k not in IMPLEMENTED %} — link only for now{% endif %}</option>
             {% endfor %}
           </select></label>
