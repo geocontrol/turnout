@@ -45,6 +45,8 @@ jobs:
       MACOS_CERTIFICATE: ${{ inputs.release && secrets.MACOS_CERTIFICATE || '' }}
       MACOS_CERTIFICATE_PASSWORD: ${{ inputs.release && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
       MACOS_SIGNING_IDENTITY: ${{ inputs.release && secrets.MACOS_SIGNING_IDENTITY || '' }}
+      MACOS_NOTARY_APPLE_ID: ${{ inputs.release && secrets.MACOS_NOTARY_APPLE_ID || '' }}
+      MACOS_NOTARY_PASSWORD: ${{ inputs.release && secrets.MACOS_NOTARY_PASSWORD || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -66,23 +68,58 @@ jobs:
       # ---- Signing (#13). The secrets do not exist yet, so these steps skip
       # ---- and the build is ad-hoc signed. Adding the secrets is the whole of
       # ---- turning it on. Release builds only: a PR never sees a certificate.
+      # How to create these secrets: docs/signing-macos.md.
       - name: Import the Apple signing certificate
         if: env.MACOS_CERTIFICATE != ''
         run: |
+          kc="$RUNNER_TEMP/build.keychain-db"
+          kcpass=$(openssl rand -hex 24)
           echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p runner build.keychain
-          security default-keychain -s build.keychain
-          security unlock-keychain -p runner build.keychain
-          security import "$RUNNER_TEMP/cert.p12" -k build.keychain \
-            -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k runner build.keychain
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" >/dev/null
+          # Default and first in the search list, so codesign and notarytool
+          # (which Briefcase calls without naming a keychain) both find it.
+          security default-keychain -s "$kc"
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/cert.p12"
-      - name: Package (signed)
+          echo "Identities available for signing:"
+          security find-identity -v -p codesigning "$kc" | sed 's/[0-9A-F]\{40\}/<hash>/'
+
+      # Briefcase notarises with the keychain profile "briefcase-macOS-<team
+      # id>", and in a non-interactive run it stops if that profile is missing.
+      # The team id is the part in brackets at the end of the identity name.
+      - name: Store the notarisation credentials
+        if: env.MACOS_SIGNING_IDENTITY != ''
+        run: |
+          team=$(printf '%s' "$MACOS_SIGNING_IDENTITY" | sed -n 's/.*(\([0-9A-Z]*\))$/\1/p')
+          test -n "$team" || { echo "::error::MACOS_SIGNING_IDENTITY must end with (TEAMID)"; exit 1; }
+          xcrun notarytool store-credentials "briefcase-macOS-$team" \
+            --apple-id "$MACOS_NOTARY_APPLE_ID" \
+            --team-id "$team" \
+            --password "$MACOS_NOTARY_PASSWORD"
+
+      - name: Package (signed and notarised)
         if: env.MACOS_SIGNING_IDENTITY != ''
         run: briefcase package macOS --identity "$MACOS_SIGNING_IDENTITY" --no-input
+
+      - name: Check the signature and notarisation
+        if: env.MACOS_SIGNING_IDENTITY != ''
+        run: |
+          dmg=$(ls dist/*.dmg)
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature -v "$dmg"
+
       - name: Package (ad-hoc signed)
         if: env.MACOS_SIGNING_IDENTITY == ''
         run: briefcase package macOS --adhoc-sign --no-input
+
+      - name: Remove the signing keychain
+        if: always() && env.MACOS_CERTIFICATE != ''
+        run: security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
 
       - uses: actions/upload-artifact@v4
         with:
