@@ -291,3 +291,59 @@ def test_stop_is_safe_when_the_tray_never_started():
     stop()
 
     assert server.should_exit is True
+
+
+def test_the_self_test_writes_its_report_to_a_file(tmp_path, monkeypatch, capsys):
+    """A packaged macOS app has no visible stdout (the spike measured it).
+
+    So the report has to land somewhere a volunteer can find and attach to an
+    email, and the run has to say where.
+    """
+    monkeypatch.setenv("TURNOUT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(desktop, "_https_reachable", lambda: False)
+    assert desktop.self_test() == 1
+
+    report = tmp_path / "self-test.txt"
+    assert report.exists()
+    text = report.read_text()
+    assert "FAILED" in text and "templates" in text and str(tmp_path) in text
+    assert str(report) in capsys.readouterr().out
+
+
+def test_the_self_test_report_is_replaced_not_appended(tmp_path, monkeypatch):
+    """The file answers 'what does it say now?', not 'what did it ever say?'."""
+    monkeypatch.setenv("TURNOUT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(desktop, "_https_reachable", lambda: False)
+    desktop.self_test()
+    monkeypatch.setattr(desktop, "_https_reachable", lambda: True)
+    assert desktop.self_test() == 0
+    assert "FAILED" not in (tmp_path / "self-test.txt").read_text()
+
+
+def test_running_the_package_behaves_as_the_packaged_app(tmp_path):
+    """`python -m turnout` is the Briefcase entry point.
+
+    Briefcase does not set sys.frozen, so the entry point must set
+    TURNOUT_FROZEN itself. Without it the data directory is the working
+    directory, which for a double-clicked macOS app is `/`. Proved here by
+    where --self-test leaves its report: the per-user data directory, not
+    ./data under the working directory.
+    """
+    import subprocess
+
+    if sys.platform != "linux":
+        import pytest
+        pytest.skip("checks the Linux data directory")
+
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("TURNOUT_DATA_DIR", "TURNOUT_FROZEN", "TURNOUT_DB")}
+    env["XDG_DATA_HOME"] = str(tmp_path / "xdg")
+    work = tmp_path / "cwd"
+    work.mkdir()
+    subprocess.run(
+        [sys.executable, "-m", "turnout", "--self-test"],
+        cwd=work, env={**env, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+        capture_output=True, timeout=60,
+    )
+    assert (tmp_path / "xdg" / "turnout" / "self-test.txt").exists()
+    assert not (work / "data").exists()

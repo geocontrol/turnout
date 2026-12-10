@@ -29,3 +29,8 @@ env/
 # SDD isolated workspaces
 .worktrees/
 .superpowers/
+
+# Briefcase
+build/
+dist/
+logs/
