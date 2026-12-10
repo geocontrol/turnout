@@ -1,0 +1,6 @@
+# Turnout release notes
+
+## 0.1.0 (unreleased)
+
+* First packaged build: Turnout as a desktop app that opens in your browser
+  and sits in the tray, with backup and restore, and an update notice.

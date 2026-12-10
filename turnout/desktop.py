@@ -144,10 +144,22 @@ def self_test() -> int:
 
     checks.append(("HTTPS works (needed by every platform adapter)", _https_reachable()))
 
-    print(f"Turnout {__version__}")
-    print(f"data directory: {paths.data_dir()}")
-    for name, ok in checks:
-        print(f"  [{'OK' if ok else 'FAILED'}] {name}")
+    lines = [f"Turnout {__version__}", f"data directory: {paths.data_dir()}"]
+    lines += [f"  [{'OK' if ok else 'FAILED'}] {name}" for name, ok in checks]
+    report = "\n".join(lines) + "\n"
+
+    # A packaged macOS app has no visible stdout: the spike measured it. So
+    # the report goes to a file beside the log, replaced on every run, and
+    # the run says where. Printing as well costs nothing and keeps the
+    # terminal case (Linux, Windows, a source checkout) as it was.
+    out = paths.self_test_path()
+    try:
+        out.write_text(report, encoding="utf-8")
+        where = f"report written to {out}"
+    except OSError as exc:
+        where = f"could not write the report to {out}: {exc}"
+    log.info("self-test:\n%s%s", report, where)
+    print(report + where)
     return 0 if all(ok for _, ok in checks) else 1
 
 

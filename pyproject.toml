@@ -1,0 +1,91 @@
+# Briefcase packaging for the Turnout desktop app.
+#
+# Started from a fresh Briefcase 0.4.5 template (`briefcase new`), as the
+# packaging spike (docs/superpowers/spikes/2026-09-22-packaging-tool.md)
+# requires, then ported to Turnout. Where the plan's Task 8 draft differs,
+# the spike and this file are the authority.
+#
+#   briefcase dev                 run from source, as the packaged app would
+#   briefcase create / build      make the app bundle for this platform
+#   briefcase package             make the installer (.dmg, .msi, .deb, ...)
+#
+# Linux builds from another distro or from macOS need Docker and an explicit
+# target, e.g. `briefcase build linux system --target debian:bookworm`.
+
+[tool.briefcase]
+project_name = "Turnout"
+bundle = "io.github.geocontrol"
+# Keep in step with turnout/__init__.py: tests/test_packaging_config.py checks.
+version = "0.1.0"
+url = "https://github.com/geocontrol/turnout"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+# A role, not a person: this repo is public. The address goes into installer
+# metadata (the .deb Maintainer field, the macOS bundle); replace it with a
+# project address once there is one.
+author = "Turnout contributors"
+author_email = "turnout@geocontrol.invalid"
+
+[tool.briefcase.app.turnout]
+formal_name = "Turnout"
+description = "One event, every platform: publish once, gather the sign-ups back into one list."
+long_description = """Turnout publishes one event to several event and ticketing
+platforms, pulls the sign-ups back into a single list, and holds a capacity
+across all of them. Built for campaigning and community groups.
+"""
+# Placeholder until there is a real icon (#15). Briefcase falls back to its
+# default icon for any size it cannot find under this stem.
+icon = "turnout/resources/icon"
+sources = ["turnout"]
+test_sources = ["tests"]
+# A GUI app, not a console one: double-clicking must not open a terminal.
+# Turnout has no window of its own; it opens the browser and holds a tray.
+console_app = false
+
+# The runtime dependencies, as in requirements.in. Briefcase resolves these
+# for each target platform itself, which is what keeps pystray's per-OS tray
+# backends right (see tests/test_requirements_lock.py for the lock's own
+# problem). For reproducible release builds, CI installs with
+# PIP_CONSTRAINT=requirements.txt so the pinned versions win.
+# tests/test_packaging_config.py keeps this list and requirements.in in step.
+requires = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "jinja2>=3.1",
+    "httpx>=0.27",
+    "qrcode>=7.4",
+    "tzdata>=2024.1",
+    "python-multipart>=0.0.9",
+    "pystray>=0.19",
+    "pillow>=10.0",
+]
+test_requires = ["pytest>=8.0"]
+
+[tool.briefcase.app.turnout.macOS]
+universal_build = true
+# A GUI .app has no stdout; std-nslog sends print() to the unified log.
+# --self-test also writes its report to a file for the same reason.
+requires = ["std-nslog~=2.0.0"]
+
+[tool.briefcase.app.turnout.windows]
+requires = []
+
+[tool.briefcase.app.turnout.linux]
+requires = []
+
+# The template's Toga/GTK build dependencies are pruned: Turnout has no Toga
+# UI, and left in they break the Debian build (spike, finding 4). The tray
+# needs only the AppIndicator runtime library, and the launcher already
+# survives its absence.
+[tool.briefcase.app.turnout.linux.system.debian]
+system_requires = []
+system_runtime_requires = ["gir1.2-ayatanaappindicator3-0.1"]
+
+[tool.briefcase.app.turnout.linux.system.rhel]
+system_requires = []
+system_runtime_requires = ["libayatana-appindicator-gtk3"]
+
+[tool.briefcase.app.turnout.linux.flatpak]
+flatpak_runtime = "org.freedesktop.Platform"
+flatpak_runtime_version = "25.08"
+flatpak_sdk = "org.freedesktop.Sdk"

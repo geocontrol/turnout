@@ -71,6 +71,11 @@ def log_path() -> Path:
     return data_dir() / "turnout.log"
 
 
+def self_test_path() -> Path:
+    """What --self-test found, last run. A packaged Mac app prints nowhere."""
+    return data_dir() / "self-test.txt"
+
+
 def state_path() -> Path:
     """Small JSON: the port in use, and whether update checks are wanted."""
     return data_dir() / "state.json"
