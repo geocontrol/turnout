@@ -50,6 +50,7 @@ jobs:
     # reaches a real platform would pass here today and fail in a tunnel, on a
     # train, or on the laptop of the volunteer this is built for.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -60,8 +61,22 @@ jobs:
       # pytest is a dev dependency, not a runtime one: requirements.txt is the
       # pinned set that ships, and requirements-dev.txt drags in Briefcase.
       - run: pip install -r requirements.txt pytest
-      - name: Run the suite with outbound traffic blocked
+      # Cut the network for the test run only, not for the whole machine.
+      # Dropping all outbound traffic with iptables also cut the runner's own
+      # link to GitHub: the job froze on its last reported step and was
+      # failed as lost about 45 minutes later, on every run. A fresh network
+      # namespace has only a loopback interface, so the suite sees no network
+      # at all while the runner keeps talking to GitHub.
+      #
+      # PATH is passed through explicitly because sudo resets it, and the
+      # Python that setup-python installed is only on the runner's PATH.
+      - name: Run the suite with no network
         run: |
-          sudo iptables -P OUTPUT DROP
-          sudo iptables -A OUTPUT -o lo -j ACCEPT
-          python -m pytest tests -q
+          sudo unshare --net env "PATH=$PATH:/usr/sbin:/sbin" RUNNER_USER="$(id -un)" sh -euc '
+            ip link set lo up
+            # Prove the block is real before trusting a green run.
+            if sudo -u "$RUNNER_USER" env "PATH=$PATH" python -c "import socket; socket.create_connection((\"1.1.1.1\", 53), timeout=3)" 2>/dev/null; then
+              echo "network is reachable inside the namespace: the check would prove nothing"; exit 1
+            fi
+            exec sudo -u "$RUNNER_USER" env "PATH=$PATH" python -m pytest tests -q
+          '
