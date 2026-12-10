@@ -50,7 +50,7 @@ jobs:
           {
             python3 -c 'import json; print(json.load(open("artifacts/latest.json"))["notes"] or "See CHANGELOG.")'
             echo
-            echo "Installers: macOS (.dmg), Windows (.msi), Ubuntu 22.04 and 24.04 (.deb)."
+            echo "Installers: macOS (.dmg), Windows (.msi), Ubuntu 24.04 (.deb)."
             echo "The Windows installer is not signed yet, so Windows warns on first launch."
           } > "$RUNNER_TEMP/notes.md"
       - name: Create the draft release

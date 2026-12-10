@@ -36,7 +36,8 @@ env:
 
 jobs:
   macos:
-    runs-on: macos-14
+    # macos-14 is no longer offered ("configuration not supported").
+    runs-on: macos-15
     timeout-minutes: 45
     # At job level because a step's `if` cannot see that step's own env.
     # Empty until #13 adds the secrets, and always empty on a pull request.
@@ -124,13 +125,14 @@ jobs:
           if-no-files-found: error
 
   linux:
-    # Built natively on each Ubuntu release, with that release's own Python:
-    # a Briefcase system package uses the distro's interpreter, so a .deb is
-    # tied to the release it was built on. 22.04 is the oldest supported.
+    # Built natively, with the release's own Python: a Briefcase system
+    # package uses the distro's interpreter, so a .deb is tied to the release
+    # it was built on. 22.04 is not built: its system Python is 3.10 and
+    # Briefcase 0.4.5 needs 3.11 or newer to run.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -138,7 +140,10 @@ jobs:
       - name: Build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq python3-dev python3-venv build-essential
+          # The tray library is a runtime requirement, but Briefcase checks
+          # for it before building too.
+          sudo apt-get install -y -qq python3-dev python3-venv build-essential \
+            gir1.2-ayatanaappindicator3-0.1
       # Briefcase must run under the system Python for a native system
       # package, so no setup-python here.
       - name: Briefcase, under the system Python
