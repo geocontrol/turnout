@@ -32,6 +32,11 @@ from pathlib import Path
 import pytest
 
 APP = os.environ.get("TURNOUT_PACKAGED_APP")
+# Absolute, because the app is started from a scratch working directory: a
+# relative path would then name nothing (POSIX resolves it against the
+# child's cwd; Windows happened to resolve it against the parent's).
+if APP:
+    APP = str(Path(APP).resolve())
 
 pytestmark = pytest.mark.skipif(
     not APP, reason="set TURNOUT_PACKAGED_APP to a built app to run these")

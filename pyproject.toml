@@ -45,8 +45,10 @@ console_app = false
 # The runtime dependencies, as in requirements.in. Briefcase resolves these
 # for each target platform itself, which is what keeps pystray's per-OS tray
 # backends right (see tests/test_requirements_lock.py for the lock's own
-# problem). For reproducible release builds, CI installs with
-# PIP_CONSTRAINT=requirements.txt so the pinned versions win.
+# problem). Release builds pin them to the lock on the command line:
+#   briefcase create -C 'requirement_installer_args=["--constraint", "./requirements.txt"]'
+# Not set here, because Briefcase passes the path as the host's absolute path,
+# which a Docker build (`--target debian:bookworm`) cannot open.
 # tests/test_packaging_config.py keeps this list and requirements.in in step.
 requires = [
     "fastapi>=0.115",

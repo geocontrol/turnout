@@ -55,3 +55,38 @@ def test_the_entry_point_marks_the_app_as_packaged():
     src = (ROOT / "turnout" / "__main__.py").read_text()
     assert 'os.environ.setdefault("TURNOUT_FROZEN", "1")' in src
     assert src.index("TURNOUT_FROZEN") < src.index("from turnout")
+
+
+def test_latest_json_is_what_the_update_check_reads(tmp_path, monkeypatch):
+    """The release writes it, a running copy reads it: they must agree.
+
+    Built for a version above this one, it must come back from
+    update.check() as a newer release, URL and notes intact.
+    """
+    import importlib.util
+    import json
+
+    import httpx
+
+    from turnout import update
+
+    spec = importlib.util.spec_from_file_location(
+        "make_latest_json", ROOT / "scripts" / "make_latest_json.py")
+    mlj = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mlj)
+
+    assert mlj.version() == _config()["tool"]["briefcase"]["version"]
+    body = mlj.build("99.0.0")
+    assert body["url"].endswith("/releases/tag/v99.0.0")
+
+    monkeypatch.setenv("TURNOUT_DATA_DIR", str(tmp_path))
+    seen = []
+
+    def reply(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, content=json.dumps(body))
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        found = update.check(client)
+    assert seen == [update.FEED]
+    assert found == {"version": "99.0.0", "url": body["url"], "notes": body["notes"]}
