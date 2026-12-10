@@ -351,3 +351,20 @@ publishing lands (step 4) an event becomes a
 
 That interop stays **strictly optional**. A tenants' union must be able to
 run Turnout end to end without knowing CultureBlocs exists.
+
+## Licence
+
+Turnout is free software, licensed under the **GNU Affero General Public
+License v3.0 or later** (`AGPL-3.0-or-later`). The full text is in
+[`LICENSE`](LICENSE).
+
+In short, you can use it, change it and share it. If you share a changed copy,
+or let people use a changed copy over a network, you must offer them its
+source under the same licence. The "over a network" part is why this is the
+Affero licence rather than the plain GPL: Turnout may gain an optional hosted
+part, and a group that improves that should be able to get the improvements
+back.
+
+The libraries Turnout ships with are under permissive or weak-copyleft
+licences (MIT, BSD, Apache-2.0, MPL-2.0, LGPL), all of which can be
+distributed under AGPL-3.0.
