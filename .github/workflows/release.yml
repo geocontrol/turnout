@@ -1,0 +1,64 @@
+name: release
+
+# Push a tag like v0.1.0 and this builds and tests every installer (by
+# calling build.yml), then creates a **draft** GitHub Release with them and
+# latest.json attached. Nothing is public until a person reads the draft and
+# presses Publish: releasing is outward-facing, and the update check in every
+# installed copy reads `releases/latest`, which only counts published ones.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag must match the version being built
+        run: |
+          want="v$(python3 scripts/make_latest_json.py /dev/null | awk '{print $NF}')"
+          if [ "$GITHUB_REF_NAME" != "$want" ]; then
+            echo "::error::tag $GITHUB_REF_NAME but turnout/__init__.py says $want"
+            exit 1
+          fi
+
+  build:
+    needs: check-version
+    uses: ./.github/workflows/build.yml
+    with:
+      release: true
+    secrets: inherit
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - run: python3 scripts/make_latest_json.py artifacts/latest.json
+      - name: Release notes
+        run: |
+          {
+            python3 -c 'import json; print(json.load(open("artifacts/latest.json"))["notes"] or "See CHANGELOG.")'
+            echo
+            echo "Installers: macOS (.dmg), Windows (.msi), Ubuntu 22.04 and 24.04 (.deb)."
+            echo "The Windows installer is not signed yet, so Windows warns on first launch."
+          } > "$RUNNER_TEMP/notes.md"
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l artifacts
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --draft --verify-tag \
+            --title "Turnout ${GITHUB_REF_NAME#v}" \
+            --notes-file "$RUNNER_TEMP/notes.md"
