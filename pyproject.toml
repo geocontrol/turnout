@@ -71,6 +71,10 @@ requires = ["std-nslog~=2.0.0"]
 
 [tool.briefcase.app.turnout.windows]
 requires = []
+# Install for the current user only: no "just me or everyone" question and no
+# administrator prompt, so a volunteer can install on a laptop they don't
+# administer. Briefcase's default asks the user to choose.
+system_installer = false
 
 [tool.briefcase.app.turnout.linux]
 requires = []

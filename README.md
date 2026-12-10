@@ -15,11 +15,14 @@ for one real group. Everything after this is widening.
 
 ## Quick start
 
-**If you just want to use it:** installers for your computer will be
-published on the [Releases](https://github.com/geocontrol/turnout/releases)
-page. Once they are, download the one for your platform, install it, and open
-Turnout from your applications. There is nothing to configure — no accounts,
-no API tokens.
+**If you just want to use it:** download the installer for your computer
+(Mac, Windows or Ubuntu 24.04) from the
+[Releases](https://github.com/geocontrol/turnout/releases) page, and follow
+**[Installing Turnout](docs/installing.md)**. That guide is written for the
+volunteer who'll run it, and covers the warnings your computer shows, where
+your data is kept, and backing up. Making an event and its link needs no
+accounts; publishing to a platform needs that platform's access key, added
+in Turnout.
 
 **If you are working on it:**
 
@@ -250,6 +253,14 @@ tests/            161 tests, no network
 
 ## Status
 
+- **Desktop installers** are built and tested by CI for macOS, Windows and
+  Ubuntu 24.04, and a version tag makes a draft release
+  ([release checklist](docs/release-checklist.md)). The Windows installer
+  isn't signed, so Windows warns on first launch; `docs/installing.md` says
+  what to click. macOS signing is wired in and switches on when its secrets
+  are added (#13). Homebrew, winget
+  and Flathub come after a stable release; until then the in-app notice is
+  the update path.
 - Steps 1 and 3 are exercised end to end.
 - **The clock.** The event carries its own timezone, chosen on the form, and
   every platform is told the instant in UTC converted from it. A build that
